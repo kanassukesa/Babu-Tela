@@ -34,6 +34,10 @@ pub struct Item {
     pub by: i64,
     /// Display name of the person, so a late joiner can show it.
     pub by_name: String,
+    /// The album cover (Deezer) or the video's picture (YouTube), when
+    /// there is one. Only those two hosts are taken from others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
 }
 
 /// Whether the current song is playing or paused.
@@ -242,8 +246,23 @@ impl Queue {
                 let Some(item) = parse_item(&msg["song"]) else {
                     return false;
                 };
-                self.add(item)
+                if msg["next"].as_bool() == Some(true) {
+                    self.add_next(item)
+                } else {
+                    self.add(item)
+                }
             }
+            Some("m-order") => {
+                let ids: Vec<String> = msg["ids"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                    .unwrap_or_default();
+                self.set_order(&ids)
+            }
+            Some("m-seek") => match (msg["id"].as_str(), msg["at"].as_f64()) {
+                (Some(id), Some(at)) => self.seek(id, at),
+                _ => false,
+            },
             Some("m-skip") => {
                 let Some(id) = msg["id"].as_str() else {
                     return false;
@@ -260,7 +279,7 @@ impl Queue {
                 let Some(id) = msg["id"].as_str() else {
                     return false;
                 };
-                self.start_playing(id)
+                self.start_playing_at(id, msg["at"].as_f64().unwrap_or(0.0))
             }
             Some("m-state") => {
                 let items = msg["queue"]
@@ -336,6 +355,80 @@ impl Queue {
         changed
     }
 
+    /// Puts `item` right after the song playing now (first, if none).
+    pub fn add_next(&self, item: Item) -> bool {
+        let changed = {
+            let mut g = self.lock();
+            if g.items.iter().any(|i| i.id == item.id) {
+                false
+            } else {
+                if g.items.is_empty() {
+                    g.started_at = None;
+                    g.offset = Duration::ZERO;
+                    g.state = State::Playing;
+                    g.items.push_back(item);
+                } else {
+                    g.items.insert(1, item);
+                }
+                true
+            }
+        };
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
+    /// Puts what comes next (not the song playing now) in the order of
+    /// `ids`; songs not named keep their places after those that are.
+    pub fn set_order(&self, ids: &[String]) -> bool {
+        let changed = {
+            let mut g = self.lock();
+            if g.items.len() < 3 {
+                false
+            } else {
+                let head = g.items.pop_front();
+                let mut rest: Vec<Item> = g.items.drain(..).collect();
+                let before: Vec<String> = rest.iter().map(|i| i.id.clone()).collect();
+                rest.sort_by_key(|i| ids.iter().position(|id| *id == i.id).unwrap_or(usize::MAX));
+                let changed = rest.iter().map(|i| &i.id).ne(before.iter());
+                g.items.extend(head);
+                g.items.extend(rest);
+                changed
+            }
+        };
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
+    /// The ids of what comes next, in order (for `m-order`).
+    pub fn next_ids(&self) -> Vec<String> {
+        self.lock().items.iter().skip(1).map(|i| i.id.clone()).collect()
+    }
+
+    /// The song playing now goes on from `at` seconds (its DJ starts it
+    /// there again and says so with `m-start`).
+    pub fn seek(&self, id: &str, at: f64) -> bool {
+        let at = Duration::from_secs_f64(at.max(0.0));
+        let changed = {
+            let mut g = self.lock();
+            match g.items.front() {
+                Some(it) if it.id == id => {
+                    g.offset = at;
+                    g.started_at = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
     /// Removes the item whose id matches (any position; usually the head).
     /// The next head gets a reset clock, off until its DJ sends `m-start`.
     pub fn skip(&self, id: &str) -> bool {
@@ -370,13 +463,20 @@ impl Queue {
     /// The DJ started playing the song whose id matches the head. Starts
     /// the elapsed clock from 0 for everyone, including the DJ (so the
     /// seconds the yt-dlp download took do not count).
+    #[cfg(test)]
     pub fn start_playing(&self, id: &str) -> bool {
+        self.start_playing_at(id, 0.0)
+    }
+
+    /// The DJ's player began sounding `at` seconds into the song (not 0
+    /// after a seek).
+    pub fn start_playing_at(&self, id: &str, at: f64) -> bool {
         let changed = {
             let mut g = self.lock();
             match g.items.front() {
                 Some(it) if it.id == id => {
                     g.started_at = Some(Instant::now());
-                    g.offset = Duration::ZERO;
+                    g.offset = Duration::from_secs_f64(at.max(0.0));
                     g.state = State::Playing;
                     true
                 }
@@ -458,6 +558,7 @@ fn serialize_item(item: &Item) -> Value {
         "service": item.service,
         "by": item.by,
         "byName": item.by_name,
+        "cover": item.cover,
     })
 }
 
@@ -472,6 +573,10 @@ fn parse_item(v: &Value) -> Option<Item> {
         service: v["service"].as_str().unwrap_or("").to_owned(),
         by: v["by"].as_i64()?,
         by_name: v["byName"].as_str().unwrap_or("").to_owned(),
+        cover: v["cover"]
+            .as_str()
+            .filter(|u| super::catalog::cover_allowed(u))
+            .map(str::to_owned),
     })
 }
 
@@ -507,15 +612,44 @@ pub fn volume_message(volume: f32) -> Value {
 }
 
 /// `m-start`: the DJ actually began playing `id`. The clock then starts.
+#[cfg(test)]
 pub fn start_message(id: &str) -> Value {
     json!({ "t": "m-start", "id": id })
+}
+
+/// `m-start` for a song that began `at` seconds in (after a seek).
+pub fn start_message_at(id: &str, at: f64) -> Value {
+    json!({ "t": "m-start", "id": id, "at": at })
+}
+
+/// `m-add` for a song that goes right after the one playing now.
+pub fn add_next_message(item: &Item) -> Value {
+    json!({ "t": "m-add", "song": serialize_item(item), "next": true })
+}
+
+/// `m-order`: what comes next, in this order.
+pub fn order_message(ids: &[String]) -> Value {
+    json!({ "t": "m-order", "ids": ids })
+}
+
+/// `m-seek`: the song playing now goes on from `at` seconds.
+pub fn seek_message(id: &str, at: f64) -> Value {
+    json!({ "t": "m-seek", "id": id, "at": at })
 }
 
 /// Says `t` is one of this module's.
 pub fn handles(t: &str) -> bool {
     matches!(
         t,
-        "m-add" | "m-skip" | "m-pause" | "m-play" | "m-start" | "m-state" | "m-volume"
+        "m-add"
+            | "m-skip"
+            | "m-pause"
+            | "m-play"
+            | "m-start"
+            | "m-state"
+            | "m-volume"
+            | "m-order"
+            | "m-seek"
     )
 }
 
@@ -533,6 +667,7 @@ mod tests {
             service: "YouTube".into(),
             by,
             by_name: "x".into(),
+            cover: None,
         }
     }
 
@@ -603,6 +738,28 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         // The clock is still at 0 because the DJ has not sent `m-start`.
         assert!(q.view().elapsed < 0.01, "{}", q.view().elapsed);
+    }
+
+    #[test]
+    fn play_next_reorder_and_seek_travel_to_the_others() {
+        let (here, there) = (Queue::new(), Queue::new());
+        for q in [&here, &there] {
+            q.add(item("a", 1));
+            q.add(item("b", 1));
+        }
+        assert!(here.add_next(item("c", 1)));
+        assert!(there.apply(&add_next_message(&item("c", 1))));
+        assert_eq!(there.next_ids(), ["c", "b"]);
+        let order = vec!["b".to_owned(), "c".to_owned()];
+        assert!(here.set_order(&order));
+        assert!(there.apply(&order_message(&order)));
+        assert_eq!(there.next_ids(), ["b", "c"]);
+        // Already in that order: nothing changes.
+        assert!(!there.set_order(&order));
+        assert!(there.apply(&seek_message("a", 42.0)));
+        let v = there.view();
+        assert!((v.elapsed - 42.0).abs() < 0.01, "{}", v.elapsed);
+        assert_eq!(v.items[0].id, "a");
     }
 
     #[test]

@@ -1,0 +1,78 @@
+# Vai em kanassukesa/Babu-Tela, no caminho .github/workflows/painel-atualizar.yml
+#
+# O Painel do Trio chama este workflow quando alguém clica em
+# "Atualizar o aplicativo com esta versão". Ele deixa o main deste repositório
+# com o código idêntico ao commit escolhido (de qualquer um dos 3 repositórios),
+# num commit de junção: nada do histórico se perde e não precisa de force push.
+# A pasta .github/workflows daqui é mantida como está.
+
+name: Painel do Trio - atualizar o aplicativo
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Repositório da versão escolhida (dono/nome)
+        required: true
+      branch:
+        description: Branch onde o commit está
+        required: true
+        default: main
+      sha:
+        description: Commit escolhido (40 caracteres)
+        required: true
+      por:
+        description: Quem pediu (usuário do GitHub)
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: painel-atualizar
+  cancel-in-progress: false
+
+jobs:
+  atualizar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Trazer a versão escolhida
+        env:
+          REPO: ${{ inputs.repo }}
+          BRANCH: ${{ inputs.branch }}
+          SHA: ${{ inputs.sha }}
+          POR: ${{ inputs.por }}
+        run: |
+          set -euo pipefail
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::repositório inválido"; exit 1; }
+          [[ "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]            || { echo "::error::branch inválida"; exit 1; }
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]                   || { echo "::error::commit inválido"; exit 1; }
+          [[ "$POR" =~ ^[A-Za-z0-9-]+$ ]]                  || { echo "::error::usuário inválido"; exit 1; }
+
+          git fetch --no-tags "https://github.com/$REPO.git" "refs/heads/$BRANCH"
+          git merge-base --is-ancestor "$SHA" FETCH_HEAD || { echo "::error::$SHA não está em $REPO/$BRANCH"; exit 1; }
+
+          # Árvore do commit escolhido, mas com a .github/workflows daqui.
+          export GIT_INDEX_FILE="$RUNNER_TEMP/indice"
+          git read-tree "$SHA"
+          git rm -r --cached -q --ignore-unmatch .github/workflows
+          git ls-tree -r HEAD -- .github/workflows | git update-index --index-info
+          ARVORE=$(git write-tree)
+          unset GIT_INDEX_FILE
+
+          if [ "$ARVORE" = "$(git rev-parse 'HEAD^{tree}')" ]; then
+            echo "O main já tem exatamente esse código. Nada a fazer."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          NOVO=$(git commit-tree "$ARVORE" -p HEAD -p "$SHA" \
+            -m "Painel do Trio: versão de $REPO (${SHA:0:7}) escolhida por $POR")
+          git push origin "$NOVO:refs/heads/main"
+          echo "main agora em ${NOVO:0:7} (código de $REPO@${SHA:0:7})" >> "$GITHUB_STEP_SUMMARY"

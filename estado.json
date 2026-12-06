@@ -23,7 +23,7 @@
       "autor": "kanassukesa",
       "texto": "Teste do Claude (vou apagar): **negrito** e link https://github.com/kanassukesa/Babu-Tela\n- item um\n- item dois",
       "quando": "2026-12-06T01:27:54.800Z",
-      "fixada": false,
+      "fixada": true,
       "resolvida": null
     }
   ],

@@ -4,5 +4,17 @@
       "kanassukesa"
     ]
   },
-  "historico": []
+  "historico": [
+    {
+      "pessoa": 2,
+      "repo": "Cyborg19922/babu-tela-src",
+      "sha": "b4c2ecd6a6a2d1448085834f726ca72bfedb0c2c",
+      "msg": "0.14.7: the music window, the profile from YouTube, and music that no longer crackles with a shared screen",
+      "por": "kanassukesa",
+      "quando": "2026-12-06T01:17:24.525Z",
+      "aprovacoes": [
+        "kanassukesa"
+      ]
+    }
+  ]
 }

@@ -18,5 +18,10 @@
     }
   ],
   "notas": [],
-  "focos": {}
+  "focos": {
+    "kanassukesa": {
+      "texto": "APK",
+      "quando": "2026-12-06T01:34:47.802Z"
+    }
+  }
 }

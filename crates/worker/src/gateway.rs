@@ -406,6 +406,11 @@ fn identify(
         }
     };
     let _ = ws.send_with_str(event("READY", &ready));
+    // Boards whose key someone waits for, and this app could pass on (a
+    // failure here only leaves that for the next time).
+    for cid in crate::tasks::wanted_on_connect(st, uid).unwrap_or_default() {
+        let _ = ws.send_with_str(event("TASKS_KEY_WANTED", &json!({ "channelId": cid })));
+    }
     tell(st, calls, people);
     if first {
         st.emit_presence(uid)?;

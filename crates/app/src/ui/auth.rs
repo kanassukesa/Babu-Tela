@@ -147,7 +147,9 @@ pub fn updating(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
                     .color(TEXT()),
             );
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(tf!("auth.downloading", version = version)).color(MUTED()));
+            ui.label(
+                egui::RichText::new(tf!("auth.downloading", version = version)).color(MUTED()),
+            );
             ui.add_space(20.0);
         });
         let shown = if total > 0 { fraction } else { 0.0 };

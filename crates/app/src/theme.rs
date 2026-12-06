@@ -87,7 +87,8 @@ impl Palette {
                 Color32::WHITE
             };
             let soft = |c: u8| (f32::from(c) * 0.16).round() as u8;
-            p.accent_soft = Color32::from_rgba_premultiplied(soft(a.r()), soft(a.g()), soft(a.b()), 0x29);
+            p.accent_soft =
+                Color32::from_rgba_premultiplied(soft(a.r()), soft(a.g()), soft(a.b()), 0x29);
         }
         p
     }
@@ -113,7 +114,11 @@ fn to_hsl(c: Color32) -> (f32, f32, f32) {
         return (0.0, 0.0, l);
     }
     let d = max - min;
-    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
     let h = if max == r {
         (g - b) / d + if g < b { 6.0 } else { 0.0 }
     } else if max == g {
@@ -127,7 +132,11 @@ fn to_hsl(c: Color32) -> (f32, f32, f32) {
 fn from_hsl(h: f32, s: f32, l: f32) -> Color32 {
     let l = l.clamp(0.0, 1.0);
     let s = s.clamp(0.0, 1.0);
-    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
     let p = 2.0 * l - q;
     let hue = |mut t: f32| {
         t = t.rem_euclid(1.0);
@@ -245,7 +254,7 @@ const FLAGS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flags.ttf"));
 /// (in nanoseconds since 1970).
 pub(crate) type FileStamp = (&'static str, u64, u128);
 
-/// The faces read from Windows' folder, once: egui, the emoji fonts
+/// The faces of Windows' folder, opened once: egui, the emoji fonts
 /// (emoji_font.rs) and the emoji list's drawing check (emoji.rs) share the
 /// same bytes. Segoe UI Emoji alone is 13 MB.
 struct Loaded {
@@ -271,6 +280,19 @@ pub(crate) fn font_stamp() -> &'static [FileStamp] {
     &loaded().stamp
 }
 
+/// A font file mapped into memory rather than read into it: its pages stay
+/// the file's, which Windows shares with every program that has the font
+/// open and reads in only where a glyph is drawn from, instead of 17 MB of
+/// copies in the app's own memory.
+fn map_font(path: &str) -> Option<memmap2::Mmap> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: the bytes must not change while mapped. Windows' fonts belong
+    // to TrustedInstaller, and its updates replace a font file instead of
+    // writing into it: the mapping keeps the bytes of the file it was made
+    // from.
+    unsafe { memmap2::Mmap::map(&file) }.ok()
+}
+
 fn read_fonts() -> Loaded {
     let mut defs = FontDefinitions::default();
     defs.font_data
@@ -286,11 +308,11 @@ fn read_fonts() -> Loaded {
                 .unwrap_or_default();
             (m.len(), since.as_nanos())
         });
-        if let Ok(bytes) = std::fs::read(path) {
-            let (len, since) = changed.unwrap_or((bytes.len() as u64, 0));
+        if let Some(map) = map_font(path) {
+            let (len, since) = changed.unwrap_or((map.len() as u64, 0));
             stamp.push((*path, len, since));
-            defs.font_data
-                .insert((*name).to_owned(), Arc::new(FontData::from_owned(bytes)));
+            let data = FontData::from_blob(Arc::new(map), 0);
+            defs.font_data.insert((*name).to_owned(), Arc::new(data));
             loaded.push(*name);
         }
     }

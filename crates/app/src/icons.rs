@@ -44,10 +44,13 @@ icons! {
     Ban => "ban",
     Bell => "bell",
     BellOff => "bell-off",
+    Calendar => "calendar",
     Chat => "chat",
+    Check => "check",
     Circle => "circle",
     Clip => "clip",
     Clock => "clock",
+    Copy => "copy",
     Direct => "direct",
     Down => "down",
     Edit => "edit",
@@ -67,11 +70,13 @@ icons! {
     Left => "left",
     Language => "language",
     Link => "link",
+    ListChecks => "list-checks",
     LogOut => "log-out",
     Marker => "marker",
     Mic => "mic",
     MicOff => "mic-off",
     Monitor => "monitor",
+    More => "more",
     Palette => "palette",
     Pause => "pause",
     Play => "play",
@@ -84,13 +89,17 @@ icons! {
     Shield => "shield",
     Screen => "screen",
     Search => "search",
+    Send => "send",
     Smile => "smile",
     Speaker => "speaker",
     Square => "square",
     Star => "star",
     StarOn => "star-on",
     Sticker => "sticker",
+    Stop => "stop",
     System => "system",
+    Tag => "tag",
+    Tasks => "tasks",
     Text => "text",
     Trash => "trash",
     Undo => "undo",
@@ -125,10 +134,12 @@ impl Icon {
         self.image(SIZE, color)
     }
 
-    /// The icon for a channel in the list: a hash for text, a speaker for voice.
+    /// The icon for a channel in the list: a hash for text, a speaker for
+    /// voice, a clipboard for a board of tasks.
     pub fn for_channel(kind: crate::model::ChannelKind) -> Icon {
         match kind {
             crate::model::ChannelKind::Voice => Icon::Speaker,
+            crate::model::ChannelKind::Tasks => Icon::Tasks,
             _ => Icon::Hash,
         }
     }
@@ -175,5 +186,6 @@ mod tests {
         assert_eq!(Icon::for_channel(ChannelKind::Voice), Icon::Speaker);
         assert_eq!(Icon::for_channel(ChannelKind::Text), Icon::Hash);
         assert_eq!(Icon::for_channel(ChannelKind::Dm), Icon::Hash);
+        assert_eq!(Icon::for_channel(ChannelKind::Tasks), Icon::Tasks);
     }
 }

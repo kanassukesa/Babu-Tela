@@ -152,12 +152,17 @@ pub fn rail(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
             if resp.hovered() {
                 widgets::paint_gradient(ui, rect, CornerRadius::same(12), 1.0);
             } else {
-                ui.painter().rect_filled(rect, CornerRadius::same(16), BG2());
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(16), BG2());
             }
             Icon::Plus
                 .image(
                     icons::SIZE,
-                    if resp.hovered() { ACCENT_INK() } else { ACCENT() },
+                    if resp.hovered() {
+                        ACCENT_INK()
+                    } else {
+                        ACCENT()
+                    },
                 )
                 .paint_at(
                     ui,
@@ -342,7 +347,11 @@ fn conversations(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
     let pending = core.pending_friends() as u32;
     let on = core.view == View::HOME;
     let (rect, resp) = row(ui, Id::unique("row-friends"), on, 34.0);
-    let color = if on || resp.hovered() { TEXT() } else { MUTED() };
+    let color = if on || resp.hovered() {
+        TEXT()
+    } else {
+        MUTED()
+    };
     Icon::Users.image(icons::SIZE, color).paint_at(
         ui,
         Rect::from_center_size(

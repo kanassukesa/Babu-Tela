@@ -174,24 +174,38 @@ pub fn register_notifications(
 
 // ---------------------------------------------------------------- COM
 
-/// COM on this thread, in the multithreaded apartment, for as long as the
-/// guard lives. A thread that already has COM in the other model (which
-/// Windows reports as RPC_E_CHANGED_MODE: the audio devices set their
-/// threads up for COM their way, and so do some drivers and programs that
-/// load into every process) keeps it: what the app does with COM works in
-/// either, and the guard then undoes nothing, so that model stays the
-/// thread's own.
+/// COM on this thread, in the multithreaded apartment or (`apartment`) a
+/// single-threaded one, for as long as the guard lives. A thread that
+/// already has COM in the other model (which Windows reports as
+/// RPC_E_CHANGED_MODE: the audio devices set their threads up for COM
+/// their way, and so do some drivers and programs that load into every
+/// process) keeps it: what the app does with COM works in either, and the
+/// guard then undoes nothing, so that model stays the thread's own.
 pub struct Com {
     started: bool,
 }
 
 impl Com {
     pub fn multithreaded() -> Result<Com, String> {
+        use windows::Win32::System::Com::COINIT_MULTITHREADED;
+        Com::start(COINIT_MULTITHREADED)
+    }
+
+    /// A single-threaded apartment without OLE1's DDE, as the shell wants
+    /// it for ShellExecuteEx: some of what it hands a file to are COM
+    /// objects that work only there, and DDE would ask every window on the
+    /// screen whether it is the program, and wait for the slow ones.
+    pub fn apartment() -> Result<Com, String> {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+        Com::start(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+    }
+
+    fn start(model: windows::Win32::System::Com::COINIT) -> Result<Com, String> {
         use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        use windows::Win32::System::Com::CoInitializeEx;
         // SAFETY: undone in Drop, on this same thread (the guard is not
         // Send), only when it started COM here.
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let hr = unsafe { CoInitializeEx(None, model) };
         if hr == RPC_E_CHANGED_MODE {
             return Ok(Com { started: false });
         }
@@ -203,9 +217,113 @@ impl Com {
 impl Drop for Com {
     fn drop(&mut self) {
         if self.started {
-            // SAFETY: matches the CoInitializeEx in `multithreaded`.
+            // SAFETY: matches the CoInitializeEx in `start`.
             unsafe { windows::Win32::System::Com::CoUninitialize() };
         }
+    }
+}
+
+// ---------------------------------------------------------------- opening
+
+/// Opens `target`, a web address or a file of this PC, with the program
+/// Windows has for it, as a double click in Explorer does (the browser,
+/// for an address), and says whether Windows could. Straight through
+/// ShellExecuteEx: the `open` crate started Windows PowerShell for each
+/// one, and a link clicked in the app reached Edge in 0.39 to 0.74 s
+/// (medians of three series), once only 17 s later; this way, in 33 to
+/// 40 ms (build/medidas/links.md). It waits for Windows to hand the
+/// target over, on a thread made for it, with COM as Windows wants it
+/// there (`Com::apartment`): the caller's thread may have any.
+pub fn shell_open(target: impl AsRef<std::ffi::OsStr>) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let target: Vec<u16> = target.as_ref().encode_wide().chain(Some(0)).collect();
+    std::thread::Builder::new()
+        .name("abrir".into())
+        .spawn(move || {
+            use windows_sys::Win32::UI::Shell::{
+                SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            let _com = Com::apartment();
+            let started = std::time::Instant::now();
+            // SAFETY: a plain struct, valid when zeroed, with its size set;
+            // the target is NUL-terminated and outlives the call.
+            let opened = unsafe {
+                let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+                info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+                // This thread ends as soon as the call returns: whatever
+                // Windows hands the target to must have it by then.
+                info.fMask = SEE_MASK_NOASYNC;
+                info.lpFile = target.as_ptr();
+                info.nShow = SW_SHOWNORMAL;
+                ShellExecuteExW(&mut info) != 0
+            };
+            let error = (!opened).then(io::Error::last_os_error);
+            // 4 to 13 ms here (214 ms the first time in a run of the app),
+            // the program started included. Much more is Windows' own wait
+            // (an antivirus looking at what starts, say), which the log
+            // tells apart from the program's.
+            crate::probe::since("abrir.windows", started);
+            let took = started.elapsed();
+            if took > std::time::Duration::from_secs(1) {
+                crate::logln!(
+                    "abrir: o Windows levou {:.1} s para entregar ao programa",
+                    took.as_secs_f64()
+                );
+            }
+            error.map_or(Ok(()), Err)
+        })?
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("a thread que abre caiu")))
+}
+
+/// While one is held, this process's timers are good to a millisecond
+/// (timeBeginPeriod; per process since Windows 10 2004). Windows' default
+/// is 15.6 ms, and tokio's sleeps round up to it: a 1 ms wait took 15.5 ms
+/// here. A file sent directly paces its packets (vendor/rtc-sctp, bbr.rs)
+/// and needs the finer ones while it goes; the rest of the time the PC
+/// sleeps as it would.
+pub struct FineTimers;
+
+impl FineTimers {
+    pub fn hold() -> FineTimers {
+        use std::sync::Once;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+            ProcessPowerThrottling, SetProcessInformation,
+        };
+        // Windows 11 ignores the request while no window of the process is
+        // visible (minimized, in the tray: where a long download waits)
+        // unless the process asks it not to.
+        static HONORED: Once = Once::new();
+        HONORED.call_once(|| {
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                StateMask: 0,
+            };
+            // SAFETY: the state lives through the call and its size is
+            // the one given; failing (older Windows) changes nothing.
+            unsafe {
+                SetProcessInformation(
+                    GetCurrentProcess(),
+                    ProcessPowerThrottling,
+                    std::ptr::from_ref(&state).cast(),
+                    size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                );
+            }
+        });
+        // SAFETY: plain call; matched by timeEndPeriod in Drop.
+        unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) };
+        FineTimers
+    }
+}
+
+impl Drop for FineTimers {
+    fn drop(&mut self) {
+        // SAFETY: matches the timeBeginPeriod in `hold`.
+        unsafe { windows_sys::Win32::Media::timeEndPeriod(1) };
     }
 }
 

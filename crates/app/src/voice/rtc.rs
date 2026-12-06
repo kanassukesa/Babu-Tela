@@ -36,6 +36,7 @@ use rtc::media::Sample;
 use rtc::peer_connection::configuration::media_engine::{
     MIME_TYPE_AV1, MIME_TYPE_H264, MIME_TYPE_OPUS,
 };
+use rtc::peer_connection::configuration::setting_engine::SctpCongestionControl;
 use rtc::peer_connection::transport::RTCIceCandidateType;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtp_transceiver::rtp_sender::{
@@ -272,6 +273,10 @@ fn video_codec(codec: Codec) -> RTCRtpCodecParameters {
 /// and nothing direct, so a call that connects at all went through it.
 const TCP_ONLY_ENV: &str = "BABUTELA_TURN_SO_TCP";
 
+/// For tests of the relay over UDP (as "Esconder meu IP" goes on most
+/// networks): only the TURN servers over UDP, and nothing direct.
+const UDP_RELAY_ONLY_ENV: &str = "BABUTELA_TURN_SO_UDP";
+
 /// "Esconder meu IP" (the settings): the connections made from now on, of
 /// calls and of files sent directly, offer only the relay's addresses, so
 /// the people on the other end see the relay's IP instead of this PC's.
@@ -279,6 +284,31 @@ static HIDE_IP: AtomicBool = AtomicBool::new(false);
 
 pub fn set_hide_ip(on: bool) {
     HIDE_IP.store(on, Ordering::Relaxed);
+}
+
+/// For tests that compare SCTP's congestion controls (`cargo xtask direto
+/// --cc`): reno, cubic or bbr, in place of the usual one (CUBIC in calls,
+/// BBR for files sent directly), on both alike.
+const SCTP_CC_ENV: &str = "BABUTELA_SCTP_CC";
+
+/// The congestion control for a connection's SCTP: `usual`, unless a test
+/// asks for another (SCTP_CC_ENV). A value that is none of the three stops
+/// the app: a test of the wrong one would measure nothing.
+pub(crate) fn sctp_congestion_control(usual: SctpCongestionControl) -> SctpCongestionControl {
+    static ASKED: std::sync::OnceLock<Option<SctpCongestionControl>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let value = std::env::var(SCTP_CC_ENV).ok()?;
+        let cc = match value.trim() {
+            "" => return None,
+            "reno" => SctpCongestionControl::Reno,
+            "cubic" => SctpCongestionControl::Cubic,
+            "bbr" => SctpCongestionControl::Bbr,
+            other => panic!("{SCTP_CC_ENV}={other}: quer reno, cubic ou bbr"),
+        };
+        crate::logln!("rtc: controle de congestionamento do SCTP: {value}");
+        Some(cc)
+    });
+    asked.unwrap_or(usual)
 }
 
 /// The ICE servers the server handed out that this WebRTC stack reaches by
@@ -329,6 +359,11 @@ pub(crate) fn ice_servers(
             urls: vec![FALLBACK_STUN.into()],
             ..Default::default()
         });
+    }
+    // Tests of the relay over UDP: only the TURN servers this stack reaches
+    // itself, nothing direct and nothing over TCP.
+    if std::env::var_os(UDP_RELAY_ONLY_ENV).is_some_and(|v| v == "1") {
+        return (out, RTCIceTransportPolicy::Relay);
     }
     out.extend_from_slice(relay);
     let hide = HIDE_IP.load(Ordering::Relaxed);
@@ -1693,7 +1728,29 @@ async fn new_pc(
         .with_ice_servers(servers)
         .with_ice_transport_policy(policy)
         .build();
+    // The data channel carries the slides, the ink and the call's own
+    // messages, beside the voice on the same upload. CUBIC (RFC 9438, as
+    // TCP on Windows) takes 30 % off on a loss where Reno takes half, and
+    // with SCTP's small windows that keeps it out of the 1 s timeouts: ten
+    // slides of photos came in 24 s instead of Reno's 44 s over a 40 ms
+    // line losing 1 %, with the voice as with Reno everywhere (`cargo xtask
+    // direto --slides`). BBR (v3, vendor/rtc-sctp's bbr.rs) did about as
+    // well here (23 s, and four slides over a 2 Mbit/s upload with a 20 ms
+    // queue in 30 s against CUBIC's 32, 1.3 % of the voice lost against
+    // 1.9 %), but it paces, which wants millisecond timers for as long as
+    // the call lasts: not worth two seconds. (BBR v1, which kept twice the
+    // path's capacity in flight whatever was lost, took 18 % of the voice
+    // on that upload.)
+    let cc = sctp_congestion_control(SctpCongestionControl::Cubic);
+    if cc == SctpCongestionControl::Bbr {
+        // BBR paces (vendor/rtc-sctp, bbr.rs), which wants millisecond
+        // timers, as a file sent directly holds them (direct/link.rs). In a
+        // call only a test asks for it: they stay for the rest of the run.
+        static FINE: std::sync::OnceLock<crate::winsys::FineTimers> = std::sync::OnceLock::new();
+        FINE.get_or_init(crate::winsys::FineTimers::hold);
+    }
     let settings = SettingEngineBuilder::new()
+        .with_sctp_congestion_control(cc)
         .with_dtls_extra_secret(pq.hook())
         .build();
     let pc = PeerConnectionBuilder::new()

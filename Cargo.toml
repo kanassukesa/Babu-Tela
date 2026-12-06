@@ -10,11 +10,11 @@ resolver = "3"
 members = ["crates/buildinfo", "crates/app", "crates/denoise", "crates/setup", "crates/xtask"]
 # What is in vendor/ are dependencies (see [patch.crates-io]), not ours to
 # test.
-exclude = ["crates/worker", "vendor/rtc", "vendor/rtc-dtls", "vendor/saturating-time", "vendor/tor-dirclient"]
+exclude = ["crates/worker", "vendor/rtc", "vendor/rtc-dtls", "vendor/rtc-sctp", "vendor/saturating-time", "vendor/tor-dirclient"]
 
 # The version lives only here: the app, the server and the installer read it.
 [workspace.package]
-version = "0.14.2"
+version = "0.14.6"
 edition = "2024"
 authors = ["Babu Tela"]
 publish = false
@@ -25,6 +25,10 @@ babutela-buildinfo = { path = "crates/buildinfo" }
 babutela-denoise = { path = "crates/denoise" }
 
 arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
+# The clipboard's formats as they are (clip.rs): the PNG a program copied,
+# kept as it came, and whether files or a picture are there. Already under
+# arboard, at the version it uses.
+clipboard-win = { version = "5.4.1", features = ["std"] }
 # Tor inside the app (Configurações → Privacidade, crates/app/src/tor.rs):
 # Arti, the Tor Project's own Tor in Rust, so nothing has to be installed.
 # rustls (with the ring the app installs) for its links, and its directory
@@ -65,10 +69,12 @@ rand_core = "0.10.1"
 ring = "0.17.14"
 # The installer's payload: LZMA2 in an .xz stream, in pure Rust.
 lzma-rust2 = "0.23.0"
+# Windows' font files, mapped rather than copied into the app's memory
+# (already in the build through tract and Arti).
+memmap2 = "0.9.11"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 # The camera, through Media Foundation.
 nokhwa = { version = "0.10.11", features = ["input-msmf"] }
-open = "5.4.4"
 # H.264, which every browser decodes; built from Cisco's BSD sources.
 openh264 = "0.9.9"
 # Its C API's types, for changing an encoder's bitrate while it runs (the
@@ -182,16 +188,21 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Media",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_Storage_Xps",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    # ShellExecuteEx's struct carries a registry key.
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    # Links and files opened as Explorer opens them (winsys.rs, shell_open).
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -210,6 +221,12 @@ windows-sys = { version = "0.61.2", features = [
 # the secret down to it. This one is ours: both stay until a release of
 # webrtc-rs mixes in such a secret itself.
 #
+# And the SCTP under the data channels, with BBR for the sending side (the
+# files sent directly ask for it; Reno, the RFC's, stays everyone else's)
+# and its state in getStats: with Reno, one packet in a thousand lost at a
+# 40 ms round trip held a file near 1.5 MB/s. Why and how is at the top of
+# vendor/rtc-sctp/Cargo.toml.
+#
 # And two pieces of Arti (the Tor inside the app). Its directory client,
 # whose downloads now time out after 10 s without a byte instead of 10 s in
 # all: below some 150 KB/s the consensus never finished. And saturating-time,
@@ -221,6 +238,7 @@ windows-sys = { version = "0.61.2", features = [
 [patch.crates-io]
 rtc = { path = "vendor/rtc" }
 rtc-dtls = { path = "vendor/rtc-dtls" }
+rtc-sctp = { path = "vendor/rtc-sctp" }
 tor-dirclient = { path = "vendor/tor-dirclient" }
 saturating-time = { path = "vendor/saturating-time" }
 

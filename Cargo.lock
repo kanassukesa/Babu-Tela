@@ -763,7 +763,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "babutela"
-version = "0.14.2"
+version = "0.14.6"
 dependencies = [
  "arboard",
  "arti-client",
@@ -775,6 +775,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "chrono",
+ "clipboard-win",
  "cpal",
  "eframe",
  "egui",
@@ -785,8 +786,8 @@ dependencies = [
  "image",
  "libcrux-kem",
  "lzma-rust2",
+ "memmap2",
  "nokhwa",
- "open",
  "openh264",
  "openh264-sys2",
  "opus",
@@ -826,11 +827,11 @@ dependencies = [
 
 [[package]]
 name = "babutela-buildinfo"
-version = "0.14.2"
+version = "0.14.6"
 
 [[package]]
 name = "babutela-denoise"
-version = "0.14.2"
+version = "0.14.6"
 dependencies = [
  "realfft",
  "tract-onnx",
@@ -838,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "babutela-setup"
-version = "0.14.2"
+version = "0.14.6"
 dependencies = [
  "babutela-buildinfo",
  "lzma-rust2",
@@ -4125,25 +4126,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "is-docker"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "928bae27f42bc99b60d9ac7334e3a21d10ad8f1835a4e12ec3ec0464765ed1b3"
-dependencies = [
- "once_cell",
-]
-
-[[package]]
-name = "is-wsl"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "173609498df190136aa7dea1a91db051746d339e18476eed5ca40521f02d7aa5"
-dependencies = [
- "is-docker",
- "once_cell",
-]
-
-[[package]]
 name = "itertools"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5704,16 +5686,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "open"
-version = "5.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa576c76302b7b808eecc68061e67336c47833ef9d22caa74dda10fa9675eebc"
-dependencies = [
- "is-wsl",
- "libc",
-]
-
-[[package]]
 name = "openh264"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7189,8 +7161,6 @@ dependencies = [
 [[package]]
 name = "rtc-sctp"
 version = "0.21.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2eb430b379d90e7984306036d1646454a26b300c9c3256009eb8f7e0615e90b9"
 dependencies = [
  "bytes",
  "crc32c",
@@ -11679,7 +11649,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.14.2"
+version = "0.14.6"
 dependencies = [
  "babutela-buildinfo",
  "babutela-setup",

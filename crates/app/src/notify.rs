@@ -373,6 +373,65 @@ pub fn round_trip(title: &str, launch: &str) -> Result<Vec<String>, String> {
     Ok(found)
 }
 
+/// One of the app's notifications as the notification center keeps it.
+pub struct Kept {
+    pub title: String,
+    pub text: String,
+    /// What a click on it hands back.
+    pub launch: String,
+}
+
+/// For the app's tests: this app's notifications in the notification
+/// center, oldest first, and whether Windows lets the app show them (its
+/// setting: 0 when it does).
+pub fn center() -> Result<(Vec<Kept>, i32), String> {
+    let id = identity()?;
+    let fail = |e: windows_core::Error| e.to_string();
+    let app = HSTRING::from(&id.aumid);
+    let setting = ToastNotificationManager::CreateToastNotifierWithId(&app)
+        .and_then(|n| n.Setting())
+        .map_or(-1, |s| s.0);
+    let list = ToastNotificationManager::History()
+        .and_then(|h| h.GetHistoryWithId(&app))
+        .map_err(fail)?;
+    let mut kept = Vec::new();
+    for i in 0..list.Size().map_err(fail)? {
+        let doc = list.GetAt(i).and_then(|t| t.Content()).map_err(fail)?;
+        let launch = doc
+            .DocumentElement()
+            .and_then(|e| e.GetAttribute(&HSTRING::from("launch")))
+            .map_err(fail)?;
+        let texts = doc
+            .GetElementsByTagName(&HSTRING::from("text"))
+            .map_err(fail)?;
+        let text = |k: u32| {
+            texts
+                .Item(k)
+                .and_then(|n| n.InnerText())
+                .map(|s| s.to_string())
+                .unwrap_or_default()
+        };
+        kept.push(Kept {
+            title: text(0),
+            text: text(1),
+            launch: launch.to_string(),
+        });
+    }
+    Ok((kept, setting))
+}
+
+/// For the app's tests: empties this copy's notification center. Never the
+/// installed app's: a build being tested has a name of its own.
+pub fn clear_center() -> Result<(), String> {
+    let id = identity()?;
+    if id.aumid.eq_ignore_ascii_case(EXE) {
+        return Err("a cópia instalada não limpa as notificações".into());
+    }
+    ToastNotificationManager::History()
+        .and_then(|h| h.ClearWithId(&HSTRING::from(&id.aumid)))
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

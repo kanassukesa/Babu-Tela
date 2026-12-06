@@ -17,6 +17,9 @@ pub mod dxgi;
 pub mod hw;
 pub mod interop;
 pub mod loopback;
+pub mod memo;
+pub(crate) mod netem;
+mod ogg;
 pub mod plan;
 pub mod relay;
 pub mod rtc;
@@ -172,6 +175,11 @@ pub struct Voice {
     /// its picture nor its sound comes, until I watch it again or the share
     /// ends.
     unwatched: HashSet<i64>,
+    /// Whether my tile shows my own screen share ("Assistir transmissão"
+    /// on it). Off until asked for: the picture costs the graphics card and
+    /// the processor, and sharing needs none of it. Kept from one share to
+    /// the next while the app is open.
+    watch_own: bool,
     /// Whose screen the call view shows enlarged: its sound is the only
     /// one that comes while it is.
     screen_focus: Option<i64>,
@@ -249,6 +257,7 @@ impl Voice {
             share_audio: true,
             screen_muted: HashSet::new(),
             unwatched: HashSet::new(),
+            watch_own: false,
             screen_focus: None,
             present: None,
             streaming: HashSet::new(),
@@ -1086,16 +1095,31 @@ impl Voice {
         self.screen_muted.union(&self.unwatched).copied().collect()
     }
 
-    /// Whether I watch `uid`'s screen share (the default, for every share).
+    /// Whether I watch `uid`'s screen share: someone else's by default, for
+    /// every share; mine only once asked for (`watch_own`).
     pub fn watching(&self, uid: i64) -> bool {
+        if uid == self.me {
+            return self.watch_own;
+        }
         !self.unwatched.contains(&uid)
+    }
+
+    /// Whether my tile shows my own screen share, for the tests' report.
+    pub fn watching_own(&self) -> bool {
+        self.watch_own
     }
 
     /// "Parar de assistir" (`on` false) or "Assistir transmissão" (true)
     /// `uid`'s screen share, here only. Not watched, its sound stops coming
     /// at once, and its picture once the call view stops asking for it
     /// (stage.rs leaves it out); a share that starts later is watched.
+    /// Mine only changes what my tile shows: once it stops drawing my
+    /// screen, the sender stops making the picture for it (`frame`).
     pub fn set_watching(&mut self, uid: i64, on: bool) {
+        if uid == self.me {
+            self.watch_own = on;
+            return;
+        }
         let changed = if on {
             self.unwatched.remove(&uid)
         } else {

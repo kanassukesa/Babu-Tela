@@ -8,8 +8,11 @@
 
 use std::sync::Arc;
 
-use rtc::peer_connection::configuration::setting_engine::SctpMaxMessageSize;
+use rtc::peer_connection::configuration::setting_engine::{
+    SctpCongestionControl, SctpMaxMessageSize,
+};
 use rtc::statistics::StatsSelector;
+use rtc::statistics::report::RTCStatsReport;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use webrtc::data_channel::{DataChannel, RTCDataChannelInit};
@@ -81,6 +84,8 @@ pub struct Link {
     /// The halves of the secret the DTLS mixes in, which the descriptions
     /// carry (e2e/dtls.rs).
     pq: Arc<DtlsSecret>,
+    /// Millisecond timers while the connection lives: its pacer needs them.
+    _timers: crate::winsys::FineTimers,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -99,6 +104,13 @@ impl Link {
         let settings = SettingEngineBuilder::new()
             .with_sctp_max_receive_buffer_size(RECEIVE_WINDOW)
             .with_sctp_max_message_size(SctpMaxMessageSize::Bounded(MAX_MESSAGE))
+            // A file goes at what the path delivers, not at what Reno's
+            // halving on every loss allows (vendor/rtc-sctp, bbr.rs): at a
+            // 40 ms round trip and one packet in a thousand lost, Reno held
+            // a transfer near 1.5 MB/s.
+            .with_sctp_congestion_control(crate::voice::rtc::sctp_congestion_control(
+                SctpCongestionControl::Bbr,
+            ))
             .with_dtls_extra_secret(pq.hook())
             .build();
         let pc = PeerConnectionBuilder::new()
@@ -129,6 +141,7 @@ impl Link {
             events,
             pending: Vec::new(),
             pq,
+            _timers: crate::winsys::FineTimers::hold(),
         })
     }
 
@@ -233,11 +246,19 @@ impl Link {
 
     /// Whether the connection goes through the relay (TURN), once it is up.
     pub async fn relayed(&self) -> bool {
-        let report = self
-            .pc
+        crate::voice::rtc::relayed(&self.stats().await)
+    }
+
+    async fn stats(&self) -> RTCStatsReport {
+        self.pc
             .get_stats(std::time::Instant::now(), StatsSelector::None)
-            .await;
-        crate::voice::rtc::relayed(&report)
+            .await
+    }
+
+    /// The connection itself, for its meter (meter.rs), which reads its
+    /// statistics beside the transfer.
+    pub fn peer(&self) -> Arc<dyn PeerConnection> {
+        self.pc.clone()
     }
 
     pub async fn close(&self) {

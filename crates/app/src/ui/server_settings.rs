@@ -92,8 +92,7 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, m: &mut Modal, acts: &mut Acts
             // The menu ends at a third of the width, or further left when
             // the section and the card would not fit beside it.
             let fits = rect.width() - (56.0 + CONTENT_W + 40.0 + CARD_W + 100.0);
-            let nav_right =
-                rect.left() + (rect.width() * 0.34).min(fits).max(NAV_W + 24.0);
+            let nav_right = rect.left() + (rect.width() * 0.34).min(fits).max(NAV_W + 24.0);
             let side = Rect::from_min_max(rect.min, pos2(nav_right + 12.0, rect.bottom()));
             ui.painter().rect_filled(side, CornerRadius::ZERO, BG1());
             let nav = Rect::from_min_max(
@@ -176,13 +175,14 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, m: &mut Modal, acts: &mut Acts
                     ServerTab::Bans => bans(ui, core, sid, acts),
                     ServerTab::Reports => {
                         title(ui, t!("modal.reports_title"), t!("server.reports_hint"));
-                        reports(ui, core, sid, acts, true);
+                        reports(ui, core, sid, acts);
                     }
                 }
                 ui.add_space(if dirty { 90.0 } else { 40.0 });
             });
             if with_card {
-                let card = Rect::from_min_size(pos2(body.right() + 40.0, body.top()), vec2(CARD_W, 280.0));
+                let card =
+                    Rect::from_min_size(pos2(body.right() + 40.0, body.top()), vec2(CARD_W, 280.0));
                 profile_card(ui, core, sid, name, card);
             }
             // Changes not saved yet: the bar at the bottom, as Discord's.
@@ -205,14 +205,24 @@ fn nav_menu(ui: &mut Ui, core: &Core, sid: i64, tab: &mut ServerTab, acts: &mut 
     let groups: [(&str, Vec<NavItem>); 3] = [
         (
             s.name.as_str(),
-            vec![(ServerTab::Overview, Icon::Info, t!("server.tab_overview"), 0)],
+            vec![(
+                ServerTab::Overview,
+                Icon::Info,
+                t!("server.tab_overview"),
+                0,
+            )],
         ),
         (
             t!("server.nav_people"),
             vec![
                 (ServerTab::Members, Icon::Users, t!("server.tab_members"), 0),
                 (ServerTab::Roles, Icon::Shield, t!("modal.roles_title"), 0),
-                (ServerTab::Invites, Icon::UserPlus, t!("server.tab_invites"), 0),
+                (
+                    ServerTab::Invites,
+                    Icon::UserPlus,
+                    t!("server.tab_invites"),
+                    0,
+                ),
                 (
                     ServerTab::Access,
                     Icon::Link,
@@ -329,17 +339,29 @@ fn item(ui: &mut Ui, icon: Icon, text: &str, on: bool, danger: bool) -> egui::Re
 
 /// A section's title, with a line under it saying what it is for.
 fn title(ui: &mut Ui, text: &str, hint: &str) {
-    ui.label(egui::RichText::new(text).font(theme::bold(20.0)).color(TEXT()));
+    ui.label(
+        egui::RichText::new(text)
+            .font(theme::bold(20.0))
+            .color(TEXT()),
+    );
     if !hint.is_empty() {
         ui.add_space(2.0);
-        ui.label(egui::RichText::new(hint).size(13.0).color(TEXT().gamma_multiply(0.85)));
+        ui.label(
+            egui::RichText::new(hint)
+                .size(13.0)
+                .color(TEXT().gamma_multiply(0.85)),
+        );
     }
     ui.add_space(18.0);
 }
 
 /// A part of a section: its name and, under it, what it does.
 fn part(ui: &mut Ui, text: &str, hint: &str) {
-    ui.label(egui::RichText::new(text).font(theme::bold(15.0)).color(TEXT()));
+    ui.label(
+        egui::RichText::new(text)
+            .font(theme::bold(15.0))
+            .color(TEXT()),
+    );
     if !hint.is_empty() {
         ui.label(egui::RichText::new(hint).size(13.0).color(MUTED()));
     }
@@ -371,7 +393,11 @@ fn overview(ui: &mut Ui, core: &Core, sid: i64, name: &mut String, acts: &mut Ac
     part(ui, t!("server.icon"), t!("server.icon_hint"));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        if Button::primary(t!("server.change_icon")).small().show(ui).clicked() {
+        if Button::primary(t!("server.change_icon"))
+            .small()
+            .show(ui)
+            .clicked()
+        {
             acts.later(move |c| c.pick_files(Pick::ServerIcon(sid)));
         }
         if s.icon.is_some()
@@ -448,12 +474,20 @@ fn paint_banner(ui: &Ui, r: Rect, c: Color32, radius: u8, round_bottom: bool) {
         ui.painter().rect_filled(top, CornerRadius::same(radius), c);
         if round_bottom {
             let bottom = Rect::from_min_max(pos2(r.left(), r.bottom() - rad * 2.0), r.max);
-            ui.painter().rect_filled(bottom, CornerRadius::same(radius), light);
+            ui.painter()
+                .rect_filled(bottom, CornerRadius::same(radius), light);
         }
     }
     let inner = Rect::from_min_max(
         pos2(r.left(), r.top() + rad),
-        pos2(r.right(), if round_bottom { r.bottom() - rad } else { r.bottom() }),
+        pos2(
+            r.right(),
+            if round_bottom {
+                r.bottom() - rad
+            } else {
+                r.bottom()
+            },
+        ),
     );
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(inner.left_top(), c);
@@ -480,7 +514,10 @@ fn profile_card(ui: &mut Ui, core: &Core, sid: i64, name: &str, card: Rect) {
     let band = Rect::from_min_size(card.min, vec2(card.width(), 120.0));
     let color = theme::parse_hex(&s.color).unwrap_or(ACCENT());
     paint_banner(ui, band, color, 12, false);
-    let icon = Rect::from_min_size(pos2(card.left() + 16.0, band.bottom() - 36.0), vec2(72.0, 72.0));
+    let icon = Rect::from_min_size(
+        pos2(card.left() + 16.0, band.bottom() - 36.0),
+        vec2(72.0, 72.0),
+    );
     ui.painter()
         .rect_filled(icon.expand(4.0), CornerRadius::same(22), BG1());
     widgets::paint_server(
@@ -494,7 +531,11 @@ fn profile_card(ui: &mut Ui, core: &Core, sid: i64, name: &str, card: Rect) {
         ACCENT_INK(),
     );
     let mut y = icon.bottom() + 14.0;
-    let shown = if name.trim().is_empty() { &s.name } else { name.trim() };
+    let shown = if name.trim().is_empty() {
+        &s.name
+    } else {
+        name.trim()
+    };
     ui.painter().text(
         pos2(card.left() + 16.0, y),
         Align2::LEFT_TOP,
@@ -509,14 +550,16 @@ fn profile_card(ui: &mut Ui, core: &Core, sid: i64, name: &str, card: Rect) {
         .filter(|m| m.status.public() != Status::Offline)
         .count();
     let x = card.left() + 16.0;
-    ui.painter().circle_filled(pos2(x + 4.0, y + 8.0), 4.0, ONLINE);
-    let g = ui
-        .painter()
-        .layout_no_wrap(tf!("server.online_n", n = online), theme::small(), MUTED());
+    ui.painter()
+        .circle_filled(pos2(x + 4.0, y + 8.0), 4.0, ONLINE);
+    let g =
+        ui.painter()
+            .layout_no_wrap(tf!("server.online_n", n = online), theme::small(), MUTED());
     let w = g.size().x;
     ui.painter().galley(pos2(x + 12.0, y), g, MUTED());
     let x2 = x + 12.0 + w + 12.0;
-    ui.painter().circle_filled(pos2(x2 + 4.0, y + 8.0), 4.0, FAINT());
+    ui.painter()
+        .circle_filled(pos2(x2 + 4.0, y + 8.0), 4.0, FAINT());
     ui.painter().text(
         pos2(x2 + 12.0, y),
         Align2::LEFT_TOP,
@@ -526,13 +569,8 @@ fn profile_card(ui: &mut Ui, core: &Core, sid: i64, name: &str, card: Rect) {
     );
     y += 22.0;
     if let Some(since) = since(s.created) {
-        ui.painter().text(
-            pos2(x, y),
-            Align2::LEFT_TOP,
-            since,
-            theme::small(),
-            MUTED(),
-        );
+        ui.painter()
+            .text(pos2(x, y), Align2::LEFT_TOP, since, theme::small(), MUTED());
     }
 }
 
@@ -554,8 +592,7 @@ fn save_bar(ui: &mut Ui, core: &Core, sid: i64, name: &mut String, body: Rect, a
         pos2(body.left() - 12.0, body.bottom() - 74.0),
         vec2(body.width() + 24.0, 54.0),
     );
-    ui.painter()
-        .rect_filled(bar, CornerRadius::same(10), BG0());
+    ui.painter().rect_filled(bar, CornerRadius::same(10), BG0());
     ui.painter().rect_stroke(
         bar,
         CornerRadius::same(10),
@@ -604,7 +641,10 @@ fn invites(ui: &mut Ui, core: &Core, sid: i64, acts: &mut Acts) {
         },
     );
     ui.add_space(14.0);
-    if Button::primary(t!("server.create_invite")).show(ui).clicked() {
+    if Button::primary(t!("server.create_invite"))
+        .show(ui)
+        .clicked()
+    {
         acts.later(Core::invite);
     }
 }
@@ -842,10 +882,7 @@ fn members(
                     Vec2::splat(36.0),
                 );
                 widgets::paint_avatar(ui, core, m, av, true, BG1());
-                let color = s
-                    .role_color(m)
-                    .and_then(theme::parse_hex)
-                    .unwrap_or(TEXT());
+                let color = s.role_color(m).and_then(theme::parse_hex).unwrap_or(TEXT());
                 let x = av.right() + 12.0;
                 let shown = s.name_of(m);
                 ui.painter().text(
@@ -884,8 +921,10 @@ fn members(
                         .painter()
                         .layout_no_wrap(r.name.clone(), theme::small(), TEXT());
                     let w = g.size().x + 22.0;
-                    let pill =
-                        Rect::from_center_size(pos2(right - w / 2.0, row.center().y), vec2(w, 22.0));
+                    let pill = Rect::from_center_size(
+                        pos2(right - w / 2.0, row.center().y),
+                        vec2(w, 22.0),
+                    );
                     if pill.left() < x + 160.0 {
                         break;
                     }
@@ -1061,9 +1100,13 @@ fn bans(ui: &mut Ui, core: &Core, sid: i64, acts: &mut Acts) {
     }
 }
 
-/// A choice among several: a round mark, lit when it is the one.
+/// A choice among several: a round mark, lit when it is the one, and its
+/// name beside it, with what it means under it. A name with nothing under
+/// it (the languages) is level with the mark, in a shorter row.
 pub(super) fn radio_row(ui: &mut Ui, label: &str, hint: &str, on: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+    let alone = hint.is_empty();
+    let h = if alone { 44.0 } else { 52.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     crate::smoke::target(|| format!("opcao:{label}"), rect);
     let fill = if on {
@@ -1076,25 +1119,35 @@ pub(super) fn radio_row(ui: &mut Ui, label: &str, hint: &str, on: bool) -> bool 
     ui.painter()
         .rect_filled(rect, CornerRadius::same(RADIUS_SM), fill);
     let c = pos2(rect.left() + 20.0, rect.center().y);
-    ui.painter()
-        .circle_stroke(c, 9.0, Stroke::new(2.0, if on { ACCENT() } else { MUTED() }));
+    ui.painter().circle_stroke(
+        c,
+        9.0,
+        Stroke::new(2.0, if on { ACCENT() } else { MUTED() }),
+    );
     if on {
         ui.painter().circle_filled(c, 5.0, ACCENT());
     }
+    let label_y = if alone {
+        rect.center().y
+    } else {
+        rect.center().y - 9.0
+    };
     ui.painter().text(
-        pos2(rect.left() + 40.0, rect.center().y - 9.0),
+        pos2(rect.left() + 40.0, label_y),
         Align2::LEFT_CENTER,
         label,
         theme::bold(14.5),
         TEXT(),
     );
-    ui.painter().text(
-        pos2(rect.left() + 40.0, rect.center().y + 10.0),
-        Align2::LEFT_CENTER,
-        hint,
-        theme::small(),
-        MUTED(),
-    );
+    if !alone {
+        ui.painter().text(
+            pos2(rect.left() + 40.0, rect.center().y + 10.0),
+            Align2::LEFT_CENTER,
+            hint,
+            theme::small(),
+            MUTED(),
+        );
+    }
     ui.add_space(2.0);
     resp.clicked()
 }

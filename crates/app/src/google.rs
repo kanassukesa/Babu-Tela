@@ -64,8 +64,17 @@ pub async fn sign_in(api: Arc<Api>) -> ApiResult {
                 }
             });
         }
-        None => open::that_detached(page.as_str())
-            .map_err(|e| ApiError::msg(crate::tf!("google.no_browser", e = e)))?,
+        None => {
+            // Windows takes a moment to hand it over: not on the runtime's
+            // own threads.
+            let page = page.to_string();
+            tokio::task::spawn_blocking(move || {
+                crate::winsys::shell_open(&page).map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+            .map_err(|e| ApiError::msg(crate::tf!("google.no_browser", e = e)))?;
+        }
     }
     let code = tokio::time::timeout(WAIT, wait_for_code(&listener, &state))
         .await

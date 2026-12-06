@@ -21,6 +21,9 @@
 //! - record.rs: this PC's copy of the public record of keys (and of the
 //!   app's versions), which no key gets past unlisted, and which the apps
 //!   compare among themselves.
+//! - tasks.rs: the boards of tasks, each with a key of its own that the
+//!   readers pass on to each other, and their columns and tasks sealed
+//!   with it.
 //!
 //! What the server still sees is in README.md ("Privacidade").
 
@@ -35,6 +38,7 @@ pub mod record;
 mod seal;
 pub mod signals;
 mod store;
+pub mod tasks;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -1174,16 +1178,23 @@ impl E2e {
                 if let Some(key) = FileKey::from_parts(&f.fk, f.z.max(0) as u64) {
                     Self::remember_file(&f.u, key);
                 }
+                let kind = if f.d.is_some() {
+                    Kind::Direct
+                } else {
+                    Kind::from(f.k.clone())
+                };
                 Attachment {
                     url: f.u.clone(),
                     name: f.n.clone(),
                     size: f.z,
-                    kind: if f.d.is_some() {
-                        Kind::Direct
-                    } else {
-                        Kind::from(f.k.clone())
-                    },
+                    kind,
                     direct: f.d.clone(),
+                    // Only a sound plays as a voice message.
+                    voice: f
+                        .v
+                        .as_ref()
+                        .filter(|_| kind == Kind::Audio)
+                        .map(msg::VoiceRef::note),
                 }
             })
             .collect();
@@ -1192,6 +1203,7 @@ impl E2e {
             author_id: q.u,
             content: q.x.clone(),
             sticker: q.st.clone(),
+            voice: q.v,
         });
         // Reactions: each person's must be theirs, for this message.
         let mut reactions = Vec::new();

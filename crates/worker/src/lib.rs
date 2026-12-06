@@ -23,6 +23,7 @@ mod model;
 mod router;
 mod routes;
 mod state;
+mod tasks;
 mod util;
 
 /// The Durable Object binding declared at deploy time.

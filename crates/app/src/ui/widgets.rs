@@ -110,22 +110,44 @@ impl<'a> Button<'a> {
         self
     }
 
-    pub fn show(self, ui: &mut Ui) -> Response {
-        let font = theme::bold(if self.small { 13.0 } else { 14.0 });
-        let pad = if self.small {
+    fn font(&self) -> FontId {
+        theme::bold(if self.small { 13.0 } else { 14.0 })
+    }
+
+    /// Around the text.
+    fn pad(&self) -> Vec2 {
+        if self.small {
             vec2(10.0, 5.0)
         } else if self.wide {
             vec2(16.0, 11.0)
         } else {
             vec2(16.0, 9.0)
-        };
+        }
+    }
+
+    /// How wide it is drawn: a `wide` one takes what is left of the row.
+    pub fn width(&self, ui: &Ui) -> f32 {
+        let text = ui
+            .painter()
+            .layout_no_wrap(self.text.to_owned(), self.font(), TEXT());
+        let w = text.size().x + self.pad().x * 2.0;
+        if self.wide {
+            ui.available_width().max(w)
+        } else {
+            w
+        }
+    }
+
+    pub fn show(self, ui: &mut Ui) -> Response {
         let ink = match self.kind {
             Kind::Primary => ACCENT_INK(),
             Kind::Ghost => TEXT(),
             Kind::Danger => Color32::WHITE,
         };
-        let galley = ui.painter().layout_no_wrap(self.text.to_owned(), font, ink);
-        let mut size = galley.size() + pad * 2.0;
+        let galley = ui
+            .painter()
+            .layout_no_wrap(self.text.to_owned(), self.font(), ink);
+        let mut size = galley.size() + self.pad() * 2.0;
         if self.wide {
             size.x = ui.available_width().max(size.x);
         }
@@ -163,6 +185,25 @@ impl<'a> Button<'a> {
             resp
         }
     }
+}
+
+/// Buttons side by side in the middle of the row, each with what it stands
+/// for. Returns what the one clicked stands for.
+pub fn centered_buttons<T>(ui: &mut Ui, buttons: Vec<(Button<'_>, T)>) -> Option<T> {
+    ui.horizontal(|ui| {
+        let gap = ui.spacing().item_spacing.x;
+        let total = buttons.iter().map(|(b, _)| b.width(ui)).sum::<f32>()
+            + gap * buttons.len().saturating_sub(1) as f32;
+        ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
+        let mut clicked = None;
+        for (button, what) in buttons {
+            if button.show(ui).clicked() {
+                clicked = Some(what);
+            }
+        }
+        clicked
+    })
+    .inner
 }
 
 /// "Continuar com o Google" the way Google's branding guidelines draw it
@@ -216,6 +257,7 @@ pub fn link(ui: &mut Ui, text: &str) -> Response {
     let font = theme::body();
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, ACCENT());
     let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::click());
+    crate::smoke::target(|| format!("link:{text}"), rect);
     let hovered = resp.hovered();
     ui.painter().galley(rect.min, galley, ACCENT());
     if hovered {
@@ -416,7 +458,8 @@ pub fn pill(ui: &mut Ui, name: &str, color: Option<&str>) -> Response {
     let galley = ui.painter().layout_no_wrap(name.to_owned(), font, TEXT());
     let size = vec2(galley.size().x + 9.0 + 8.0 + 6.0 + 9.0, 20.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    ui.painter().rect_filled(rect, CornerRadius::same(10), BG3());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(10), BG3());
     let dot = color.and_then(theme::parse_hex).unwrap_or(FAINT());
     ui.painter()
         .circle_filled(pos2(rect.left() + 13.0, rect.center().y), 4.0, dot);

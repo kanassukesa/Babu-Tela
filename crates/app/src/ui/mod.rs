@@ -12,6 +12,7 @@ mod direct;
 pub mod friends;
 mod ink;
 pub mod members;
+mod memo;
 pub mod modals;
 pub mod music;
 pub mod player;
@@ -21,6 +22,7 @@ mod settings;
 pub mod sidebar;
 mod slides;
 pub mod stage;
+pub mod tasks;
 pub mod widgets;
 
 use egui::{
@@ -172,6 +174,8 @@ fn app(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
             } else if let Some((_, c)) = core.current_channel() {
                 if c.is_voice() {
                     stage::draw(ui, core, acts);
+                } else if c.is_tasks() {
+                    tasks::draw(ui, core, acts);
                 } else {
                     chat::draw(ui, core, acts);
                 }
@@ -187,12 +191,12 @@ fn app(ui: &mut Ui, core: &mut Core, acts: &mut Acts) {
         });
 }
 
-/// A centred message for an area with nothing to show (`.empty`).
 /// Whether a section of a server's settings is shown to me there.
 pub fn server_settings_shown(s: &crate::model::Server, tab: crate::core::ServerTab) -> bool {
     server_settings::shown(s, tab)
 }
 
+/// A centred message for an area with nothing to show (`.empty`).
 pub fn empty(ui: &mut Ui, title: &str, text: &str) {
     ui.with_layout(
         Layout::centered_and_justified(egui::Direction::TopDown),

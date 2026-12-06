@@ -1004,6 +1004,15 @@ impl Capture {
     }
 
     fn feed(&mut self, data: &[f32]) {
+        self.take_in(data);
+        while self.pending.len() >= CHUNK {
+            let mic: Vec<f32> = self.pending.drain(..CHUNK).collect();
+            self.chunk(&mic);
+        }
+    }
+
+    /// The device's samples, in one channel at 48 kHz, onto `pending`.
+    fn take_in(&mut self, data: &[f32]) {
         self.mono.clear();
         let ch = self.channels.max(1);
         for frame in data.chunks(ch) {
@@ -1013,10 +1022,6 @@ impl Capture {
         let mono = std::mem::take(&mut self.mono);
         self.resampler.process(&mono, &mut self.pending);
         self.mono = mono;
-        while self.pending.len() >= CHUNK {
-            let mic: Vec<f32> = self.pending.drain(..CHUNK).collect();
-            self.chunk(&mic);
-        }
     }
 
     /// Sets the chain up for the noise suppression chosen, when that
@@ -1269,6 +1274,47 @@ where
         .map_err(|e| e.to_string())
 }
 
+/// The microphone cleaned without a call, for a voice message (memo.rs):
+/// the high-pass filter, the noise suppression chosen and the gain a
+/// call's voice goes through. Only a call tells an echo canceller what the
+/// speaker played, so this one takes nothing out. The tests' voice
+/// (BABUTELA_TESTE_VOZ) takes the place of what comes out, as in a call.
+pub(super) struct Cleaner {
+    capture: Capture,
+    /// The samples given out so far, for the tests' voice.
+    clock: u32,
+}
+
+impl Cleaner {
+    /// For a microphone of `channels` at `rate`.
+    pub(super) fn new(channels: usize, rate: u32, noise: Noise) -> Result<Cleaner, String> {
+        let shared = Arc::new(AudioShared::default());
+        shared.set_noise(noise);
+        // Nothing is encoded here: the call's packets would go nowhere.
+        let (packets, _) = tokio::sync::mpsc::unbounded_channel();
+        Ok(Cleaner {
+            capture: Capture::new(channels, rate, shared, packets)?,
+            clock: 0,
+        })
+    }
+
+    /// The device's samples (its channels interleaved) in; the cleaned
+    /// sound they complete, in one channel at 48 kHz, onto `out`.
+    pub(super) fn feed(&mut self, data: &[f32], out: &mut Vec<f32>) {
+        let c = &mut self.capture;
+        c.take_in(data);
+        while c.pending.len() >= CHUNK {
+            let mic: Vec<f32> = c.pending.drain(..CHUNK).collect();
+            let mut clean = c.process(&mic);
+            if let Some(test) = c.test {
+                test.fill(self.clock, &mut clean, crate::probe::wall_ms());
+            }
+            self.clock = self.clock.wrapping_add(CHUNK as u32);
+            out.extend_from_slice(&clean);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- the speaker
 
 struct Playback {
@@ -1510,6 +1556,9 @@ impl Decoder {
                 // one (in-band FEC); before it, plain concealment for any
                 // further losses.
                 let lost = usize::from(gap - 1);
+                if ch == 1 {
+                    crate::probe::count("voz.perdidos", lost as u64);
+                }
                 let frame = self.frame.min(longest);
                 for _ in 1..lost.min(3) {
                     if let Ok(n) =
@@ -1528,6 +1577,10 @@ impl Decoder {
             }
         }
         self.last_seq = Some(seq);
+        // Measuring: with `voz.perdidos`, the share of their packets lost.
+        if ch == 1 {
+            crate::probe::count("voz.pacotes", 1);
+        }
         if let Ok(n) = self.decoder.decode_float(payload, &mut self.pcm, false) {
             out.push(&self.pcm[..n * ch]);
             if (FRAME / 8..=longest).contains(&n) {

@@ -17,8 +17,8 @@ use crate::net::Api;
 const KEEP_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// Pictures larger than this are not decoded (a decompression bomb would
-/// otherwise eat the memory).
-const MAX_PIXELS: u64 = 40_000_000;
+/// otherwise eat the memory), here nor for the clipboard (clip.rs).
+pub(crate) const MAX_PIXELS: u64 = 40_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fit {
@@ -35,6 +35,12 @@ const UNUSED_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// How often the unused ones are looked for.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
+/// Pictures kept as textures at most. Each texture takes one of the places
+/// the renderer has for them, which cannot grow (main.rs `VIEWS`); past
+/// this (a long scroll through a big server, all within `UNUSED_FOR`), the
+/// ones drawn longest ago go.
+const MAX_TEXTURES: usize = crate::VIEWS as usize / 2;
 
 enum Slot {
     Loading,
@@ -59,6 +65,29 @@ impl Cache {
             Slot::Ready(_, used) => now.duration_since(*used) < UNUSED_FOR,
             Slot::Loading | Slot::Failed => true,
         });
+    }
+
+    /// Lets go of the pictures drawn longest ago while there are more than
+    /// `max` of them.
+    fn trim(&mut self, max: usize) {
+        if self.map.len() <= max {
+            return;
+        }
+        let mut ready: Vec<(Instant, (String, Fit))> = self
+            .map
+            .iter()
+            .filter_map(|(key, slot)| match slot {
+                Slot::Ready(_, used) => Some((*used, key.clone())),
+                Slot::Loading | Slot::Failed => None,
+            })
+            .collect();
+        let Some(extra) = ready.len().checked_sub(max).filter(|n| *n > 0) else {
+            return;
+        };
+        ready.sort_unstable_by_key(|(used, _)| *used);
+        for (_, key) in ready.into_iter().take(extra) {
+            self.map.remove(&key);
+        }
     }
 }
 
@@ -122,11 +151,10 @@ impl Images {
                     Slot::Failed
                 }
             };
-            me.cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .map
-                .insert(key, slot);
+            let mut cache = me.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            cache.map.insert(key, slot);
+            cache.trim(MAX_TEXTURES);
+            drop(cache);
             me.ctx.request_repaint();
         });
         None
@@ -143,7 +171,10 @@ impl Images {
         self.dir.join(hex::encode(&h[..16]))
     }
 
-    async fn load(&self, url: &str, fit: Fit) -> Result<ColorImage, String> {
+    /// The file at `url` as it was sent, from the copy on disk when there is
+    /// one: a message's picture is kept here as the server has it,
+    /// encrypted (e2e/file.rs), and decrypted only in memory.
+    pub async fn bytes(&self, url: &str) -> Result<Vec<u8>, String> {
         let path = self.cache_path(url);
         let bytes = match tokio::fs::read(&path).await {
             Ok(b) if !b.is_empty() => {
@@ -158,9 +189,11 @@ impl Images {
                 b
             }
         };
-        // A message's picture is kept here as the server has it, encrypted
-        // (e2e/file.rs), and decrypted only in memory.
-        let bytes = crate::e2e::open_downloaded(url, bytes)?;
+        crate::e2e::open_downloaded(url, bytes)
+    }
+
+    async fn load(&self, url: &str, fit: Fit) -> Result<ColorImage, String> {
+        let bytes = self.bytes(url).await?;
         tokio::task::spawn_blocking(move || decode(&bytes, fit))
             .await
             .map_err(|e| e.to_string())?

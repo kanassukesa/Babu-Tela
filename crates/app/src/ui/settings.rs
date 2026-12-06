@@ -44,7 +44,8 @@ fn set_str(ui: &Ui, what: &str, v: String) {
 }
 
 fn get_flag(ui: &Ui, what: &str) -> bool {
-    ui.data(|d| d.get_temp::<bool>(mem_id(what))).unwrap_or(false)
+    ui.data(|d| d.get_temp::<bool>(mem_id(what)))
+        .unwrap_or(false)
 }
 
 fn set_flag(ui: &Ui, what: &str, v: bool) {
@@ -176,11 +177,8 @@ pub fn page(
         .show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
             let nav = Rect::from_min_size(rect.min, vec2(NAV_W, rect.height()));
-            ui.painter().vline(
-                nav.right(),
-                nav.y_range(),
-                Stroke::new(1.0, BG3()),
-            );
+            ui.painter()
+                .vline(nav.right(), nav.y_range(), Stroke::new(1.0, BG3()));
             let mut menu = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(nav.shrink2(vec2(8.0, 10.0)))
@@ -201,11 +199,8 @@ pub fn page(
                 theme::bold(15.0),
                 TEXT(),
             );
-            ui.painter().hline(
-                head.x_range(),
-                head.bottom(),
-                Stroke::new(1.0, BG3()),
-            );
+            ui.painter()
+                .hline(head.x_range(), head.bottom(), Stroke::new(1.0, BG3()));
             let close = Rect::from_center_size(
                 pos2(head.right() - 24.0, head.center().y),
                 vec2(32.0, 32.0),
@@ -375,7 +370,8 @@ fn nav_menu(ui: &mut Ui, core: &Core, tab: &mut SettingsTab, acts: &mut Acts) {
                 let first = item.parts[0].0;
                 for (key, text) in &item.parts {
                     let lit = on
-                        && (current == *key || (*key == first && !item.parts.iter().any(|p| p.0 == current)));
+                        && (current == *key
+                            || (*key == first && !item.parts.iter().any(|p| p.0 == current)));
                     let r = part_row(ui, text, lit);
                     crate::smoke::target(|| format!("parte:{key}"), r.rect);
                     if r.clicked() {
@@ -387,7 +383,8 @@ fn nav_menu(ui: &mut Ui, core: &Core, tab: &mut SettingsTab, acts: &mut Acts) {
         }
     }
     line(ui);
-    if nav_row_danger(ui, Icon::LogOut, t!("settings.signout")).clicked() {
+    let out = nav_row_danger(ui, Icon::LogOut, t!("settings.signout"));
+    if out.on_hover_text(t!("settings.signout_hint")).clicked() {
         acts.later(|c| c.logout(false));
     }
 }
@@ -422,7 +419,11 @@ fn nav_row(ui: &mut Ui, icon: Icon, text: &str, on: bool) -> egui::Response {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(RADIUS_MD), BG2());
     }
-    let ink = if on || resp.hovered() { TEXT() } else { MUTED() };
+    let ink = if on || resp.hovered() {
+        TEXT()
+    } else {
+        MUTED()
+    };
     icon.image(18.0, ink).paint_at(
         ui,
         Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(18.0, 18.0)),
@@ -461,23 +462,40 @@ fn nav_row_danger(ui: &mut Ui, icon: Icon, text: &str) -> egui::Response {
     resp
 }
 
-/// A part of the open section, on the line under it.
+/// A part of the open section, on the line under it. A name wider than the
+/// menu goes on to the next line ("Notificações na área de trabalho").
 fn part_row(ui: &mut Ui, text: &str, lit: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let x = rect.left() + 18.0;
-    ui.painter().vline(
-        x,
-        rect.y_range(),
-        Stroke::new(if lit { 2.0 } else { 1.0 }, if lit { TEXT() } else { BG4() }),
-    );
-    ui.painter().text(
-        pos2(x + 16.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
+    // The line, and the text past it, up to a little before the edge.
+    const LINE_X: f32 = 18.0;
+    const TEXT_X: f32 = LINE_X + 16.0;
+    let w = ui.available_width();
+    let galley = ui.painter().layout(
+        text.to_owned(),
         theme::body(),
-        if lit || resp.hovered() { TEXT() } else { MUTED() },
+        Color32::PLACEHOLDER,
+        (w - TEXT_X - 8.0).max(40.0),
     );
+    let h = (galley.size().y + 12.0).max(32.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    ui.painter().vline(
+        rect.left() + LINE_X,
+        rect.y_range(),
+        Stroke::new(
+            if lit { 2.0 } else { 1.0 },
+            if lit { TEXT() } else { BG4() },
+        ),
+    );
+    let ink = if lit || resp.hovered() {
+        TEXT()
+    } else {
+        MUTED()
+    };
+    let at = pos2(
+        rect.left() + TEXT_X,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    ui.painter().galley(at, galley, ink);
     resp
 }
 
@@ -485,7 +503,11 @@ fn part_row(ui: &mut Ui, text: &str, lit: bool) -> egui::Response {
 
 /// A part's heading; the menu's part `key` scrolls here.
 fn heading(ui: &mut Ui, key: &str, text: &str) {
-    let r = ui.label(egui::RichText::new(text).font(theme::bold(22.0)).color(TEXT()));
+    let r = ui.label(
+        egui::RichText::new(text)
+            .font(theme::bold(22.0))
+            .color(TEXT()),
+    );
     if get_str(ui, "jump") == key {
         ui.scroll_to_rect(r.rect.expand(24.0), Some(Align::TOP));
         set_str(ui, "jump", String::new());
@@ -520,7 +542,14 @@ fn row_button(ui: &mut Ui, text: &str, danger: bool) -> egui::Response {
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(RADIUS_MD),
-        Stroke::new(1.0, if danger { DANGER.gamma_multiply(0.5) } else { BG4() }),
+        Stroke::new(
+            1.0,
+            if danger {
+                DANGER.gamma_multiply(0.5)
+            } else {
+                BG4()
+            },
+        ),
         egui::StrokeKind::Inside,
     );
     ui.painter().text(
@@ -583,7 +612,11 @@ fn paint_switch(ui: &Ui, r: Rect, on: bool, hovered: bool) {
         BG4()
     };
     ui.painter().rect_filled(r, CornerRadius::same(13), fill);
-    let knob = if on { r.right() - 13.0 } else { r.left() + 13.0 };
+    let knob = if on {
+        r.right() - 13.0
+    } else {
+        r.left() + 13.0
+    };
     ui.painter()
         .circle_filled(pos2(knob, r.center().y), 9.5, Color32::WHITE);
 }
@@ -629,7 +662,11 @@ fn account(ui: &mut Ui, core: &Core, display_name: &mut String, acts: &mut Acts)
                     )
                 });
             }
-            if Button::ghost(t!("common.cancel")).small().show(ui).clicked() {
+            if Button::ghost(t!("common.cancel"))
+                .small()
+                .show(ui)
+                .clicked()
+            {
                 set_flag(ui, "editing-name", false);
             }
         });
@@ -694,10 +731,7 @@ fn account(ui: &mut Ui, core: &Core, display_name: &mut String, acts: &mut Acts)
             .width(180.0)
             .show_ui(ui, |ui| {
                 for s in Status::PICKABLE {
-                    if ui
-                        .selectable_label(s == current, s.label())
-                        .clicked()
-                    {
+                    if ui.selectable_label(s == current, s.label()).clicked() {
                         let picked = s;
                         acts.later(move |c| c.set_status(picked));
                     }
@@ -706,17 +740,8 @@ fn account(ui: &mut Ui, core: &Core, display_name: &mut String, acts: &mut Acts)
     });
 
     rule(ui);
+    // Signing out is at the bottom of the menu, from every section.
     heading(ui, "gerenciar", t!("settings.sub_manage"));
-    row(
-        ui,
-        t!("settings.signout"),
-        t!("settings.signout_hint"),
-        |ui| {
-            if row_button(ui, t!("settings.signout_btn"), false).clicked() {
-                acts.later(|c| c.logout(false));
-            }
-        },
-    );
     row(
         ui,
         t!("settings.delete_account"),
@@ -749,7 +774,12 @@ fn masked(email: &str) -> String {
 fn privacy(ui: &mut Ui, core: &Core, acts: &mut Acts) {
     heading(ui, "privacidade", t!("settings.tab_privacy"));
     let hide_ip = core.prefs.hide_ip;
-    if switch_row(ui, t!("settings.hide_ip"), t!("settings.hide_ip_hint"), hide_ip) {
+    if switch_row(
+        ui,
+        t!("settings.hide_ip"),
+        t!("settings.hide_ip_hint"),
+        hide_ip,
+    ) {
         acts.later(move |c| c.set_hide_ip(!hide_ip));
     }
     let typing = !core.prefs.no_typing;
@@ -933,7 +963,10 @@ fn system(ui: &mut Ui, core: &Core, acts: &mut Acts) {
     heading(ui, "versao", t!("settings.sub_version"));
     row(
         ui,
-        &tf!("settings.version_label", version = babutela_buildinfo::VERSION),
+        &tf!(
+            "settings.version_label",
+            version = babutela_buildinfo::VERSION
+        ),
         t!("settings.version_hint"),
         |ui| {
             if row_button(ui, t!("settings.check_updates"), false).clicked() {
@@ -941,11 +974,16 @@ fn system(ui: &mut Ui, core: &Core, acts: &mut Acts) {
             }
         },
     );
-    row(ui, t!("settings.licenses"), t!("settings.licenses_hint"), |ui| {
-        if row_button(ui, t!("settings.see"), false).clicked() {
-            acts.later(|c| c.open_modal(Modal::Licenses));
-        }
-    });
+    row(
+        ui,
+        t!("settings.licenses"),
+        t!("settings.licenses_hint"),
+        |ui| {
+            if row_button(ui, t!("settings.see"), false).clicked() {
+                acts.later(|c| c.open_modal(Modal::Licenses));
+            }
+        },
+    );
 }
 
 // ---------------------------------------------------------------- Aparência
@@ -982,7 +1020,11 @@ fn appearance(ui: &mut Ui, core: &Core, acts: &mut Acts) {
     let name = |key: &'static str| crate::lang::lookup(key).unwrap_or(key);
 
     heading(ui, "tema", t!("settings.theme"));
-    ui.label(egui::RichText::new(t!("settings.theme_hint")).size(13.0).color(MUTED()));
+    ui.label(
+        egui::RichText::new(t!("settings.theme_hint"))
+            .size(13.0)
+            .color(MUTED()),
+    );
     ui.add_space(12.0);
     let current_theme = THEMES
         .iter()
@@ -1015,7 +1057,11 @@ fn appearance(ui: &mut Ui, core: &Core, acts: &mut Acts) {
 
     rule(ui);
     heading(ui, "destaque", t!("settings.accent"));
-    ui.label(egui::RichText::new(t!("settings.accent_hint")).size(13.0).color(MUTED()));
+    ui.label(
+        egui::RichText::new(t!("settings.accent_hint"))
+            .size(13.0)
+            .color(MUTED()),
+    );
     ui.add_space(12.0);
     let current_accent = ACCENTS
         .iter()
@@ -1094,7 +1140,10 @@ fn paint_square(ui: &Ui, r: Rect, colors: [Color32; 2], on: bool, hovered: bool)
         painter.circle_stroke(c, 10.0, Stroke::new(2.0, BG0()));
         let ink = Stroke::new(2.0, ACCENT_INK());
         painter.line_segment([pos2(c.x - 4.5, c.y), pos2(c.x - 1.2, c.y + 3.5)], ink);
-        painter.line_segment([pos2(c.x - 1.2, c.y + 3.5), pos2(c.x + 4.5, c.y - 3.5)], ink);
+        painter.line_segment(
+            [pos2(c.x - 1.2, c.y + 3.5), pos2(c.x + 4.5, c.y - 3.5)],
+            ink,
+        );
     }
 }
 
@@ -1109,10 +1158,12 @@ fn custom_square(ui: &mut Ui, color: &mut [u8; 3], on: bool) -> bool {
             .on_hover_text(t!("settings.custom"));
         let tint = if on { c } else { BG2() };
         paint_square(ui, resp.rect, [tint, tint], on, resp.hovered());
-        Icon::Palette.image(22.0, if on { Color32::WHITE } else { MUTED() }).paint_at(
-            ui,
-            Rect::from_center_size(resp.rect.center(), vec2(22.0, 22.0)),
-        );
+        Icon::Palette
+            .image(22.0, if on { Color32::WHITE } else { MUTED() })
+            .paint_at(
+                ui,
+                Rect::from_center_size(resp.rect.center(), vec2(22.0, 22.0)),
+            );
     });
     *color != before
 }
@@ -1138,7 +1189,11 @@ fn preview(ui: &mut Ui, core: &Core) {
                                 .font(theme::bold(14.0))
                                 .color(TEXT()),
                         );
-                        ui.label(egui::RichText::new("12:34").font(theme::tiny()).color(FAINT()));
+                        ui.label(
+                            egui::RichText::new("12:34")
+                                .font(theme::tiny())
+                                .color(FAINT()),
+                        );
                     });
                     ui.label(egui::RichText::new(t!("settings.preview_text")).color(TEXT()));
                     ui.horizontal(|ui| {
@@ -1151,12 +1206,6 @@ fn preview(ui: &mut Ui, core: &Core) {
                         ui.label(egui::RichText::new(t!("settings.tab_appearance")).color(MUTED()));
                     });
                 });
-            });
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let _ = Button::primary(t!("settings.save")).small().show(ui);
-                let _ = Button::ghost(t!("common.cancel")).small().show(ui);
             });
         });
 }

@@ -238,6 +238,43 @@ pub const ROUTES: &[(&str, &str, bool, Handler)] = &[
         true,
         crate::e2e::put_session,
     ),
+    // channels of tasks (tasks.rs): the board, its key, its items
+    (
+        "GET",
+        "/api/channels/{cid}/tasks",
+        true,
+        crate::tasks::board,
+    ),
+    (
+        "POST",
+        "/api/channels/{cid}/tasks/keys",
+        true,
+        crate::tasks::put_keys,
+    ),
+    (
+        "PUT",
+        "/api/channels/{cid}/tasks/reseal",
+        true,
+        crate::tasks::reseal,
+    ),
+    (
+        "PUT",
+        "/api/channels/{cid}/tasks/items/{iid}",
+        true,
+        crate::tasks::put_item,
+    ),
+    (
+        "DELETE",
+        "/api/channels/{cid}/tasks/items/{iid}",
+        true,
+        crate::tasks::delete_item,
+    ),
+    (
+        "PUT",
+        "/api/channels/{cid}/tasks/items/{iid}/place",
+        true,
+        crate::tasks::place_item,
+    ),
 ];
 
 fn pair(x: i64, y: i64) -> (i64, i64) {
@@ -461,6 +498,9 @@ fn delete_account(st: &mut State, q: &mut Req) -> ApiResult {
             "DELETE FROM e2e_sessions WHERE user_id = ? OR sender_id = ?",
             params![uid, uid],
         )?;
+        // The copies of boards' keys sealed for it (those it sealed for
+        // others stay: the boards it had get a new key).
+        crate::tasks::forget_user(&st.db, uid)?;
         st.db.run("DELETE FROM users WHERE id = ?", params![uid])?; // sessions go with it
         Ok(())
     })?;
@@ -655,10 +695,8 @@ fn update_server(st: &mut State, q: &mut Req) -> ApiResult {
             )?;
         }
         if let Some(c) = &color {
-            st.db.run(
-                "UPDATE servers SET color = ? WHERE id = ?",
-                params![c, sid],
-            )?;
+            st.db
+                .run("UPDATE servers SET color = ? WHERE id = ?", params![c, sid])?;
         }
         if let Some(on) = private {
             st.db.run(
@@ -735,18 +773,42 @@ fn leave_server(st: &mut State, q: &mut Req) -> ApiResult {
 /// What I am called in this server; an empty one goes back to my name.
 fn set_nick(st: &mut State, q: &mut Req) -> ApiResult {
     let srv = st.server_for(q.uid, q.param("sid")?)?;
+    let sid = srv.int("id");
     let nick = str(q.get("nick")).trim().to_owned();
     let nick = if nick.is_empty() {
         Value::Null
     } else {
         Value::String(text(q.get("nick"), DISPLAY_LEN, "O apelido")?)
     };
+    let now = st
+        .db
+        .get(
+            "SELECT nick FROM members WHERE server_id = ? AND user_id = ?",
+            params![sid, q.uid],
+        )?
+        .map_or(Value::Null, |m| m.val("nick"));
+    // The same as it is: nothing to tell anyone, and no change counted.
+    if now == nick {
+        return ok();
+    }
+    // Every change goes to everyone in the server that is online, the
+    // whole server with it (sync_server): once a minute, in each server.
+    st.limit_msg(&nick_limit_key(q.uid, sid), 1, MINUTE, NICK_TOO_SOON)?;
     st.db.run(
         "UPDATE members SET nick = ? WHERE server_id = ? AND user_id = ?",
-        params![nick, srv.int("id"), q.uid],
+        params![nick, sid, q.uid],
     )?;
-    st.sync_server(srv.int("id"))?;
+    st.sync_server(sid)?;
     ok()
+}
+
+/// What a nickname changed again too soon hears.
+const NICK_TOO_SOON: &str =
+    "Dá para trocar o apelido deste servidor uma vez por minuto. Espere um pouco e tente de novo.";
+
+/// The count of `uid`'s nickname changes in server `sid`.
+fn nick_limit_key(uid: i64, sid: i64) -> String {
+    format!("nick:{uid}:{sid}")
 }
 
 // ---------------------------------------------------------------- channels
@@ -771,10 +833,12 @@ fn managed_channel(st: &State, q: &Req) -> ApiResult<(Row, Row)> {
 fn create_channel(st: &mut State, q: &mut Req) -> ApiResult {
     let srv = st.server_for(q.uid, q.param("sid")?)?;
     st.need(&srv, q.uid, P_MANAGE_CHANNELS)?;
-    let typ = if q.get("type") == Some(&json!("voice")) {
-        "voice"
-    } else {
-        "text"
+    // A board of tasks (tasks.rs) is a channel too; an app from before them
+    // only knows the other two.
+    let typ = match q.get("type").and_then(Value::as_str) {
+        Some("voice") => "voice",
+        Some("tasks") => "tasks",
+        _ => "text",
     };
     let pos = st
         .db
@@ -786,10 +850,10 @@ fn create_channel(st: &mut State, q: &mut Req) -> ApiResult {
         .int("p");
     let mut category = truncate(str(q.get("category")).trim(), NAME_LEN);
     if category.is_empty() {
-        category = if typ == "voice" {
-            "Canais de voz"
-        } else {
-            "Canais de texto"
+        category = match typ {
+            "voice" => "Canais de voz",
+            "tasks" => "Canais de tarefas",
+            _ => "Canais de texto",
         }
         .into();
     }
@@ -850,6 +914,10 @@ fn set_ttl(st: &mut State, q: &mut Req) -> ApiResult {
     if let Some(srv) = &a.srv {
         st.need(srv, q.uid, P_MANAGE_CHANNELS)?;
     } else if a.c.str("type") != "dm" {
+        return fail(400, "Canal inválido");
+    }
+    // A board's tasks have no time to go.
+    if a.c.str("type") == "tasks" {
         return fail(400, "Canal inválido");
     }
     st.db.run(
@@ -1319,6 +1387,13 @@ pub(crate) fn send_message(st: &mut State, q: &mut Req) -> ApiResult {
     let c = &a.c;
     if c.str("type") == "voice" {
         return fail(400, "Canais de voz não aceitam mensagens");
+    }
+    // An app from before boards of tasks shows one as a channel of text.
+    if c.str("type") == "tasks" {
+        return fail(
+            400,
+            "Canais de tarefas não têm mensagens. Atualize o Babu Tela para usar o quadro.",
+        );
     }
     if a.perms & P_SEND == 0 {
         return fail(403, "Você não pode enviar mensagens neste canal");

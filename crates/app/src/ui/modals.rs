@@ -11,10 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::Acts;
 use super::widgets::{self, Button};
-use crate::core::{
-    Action, Core, ErrTo, FormId, Modal, PopKind, ShareTab,
-    StickerTab, Then,
-};
+use crate::core::{Action, Core, ErrTo, FormId, Modal, PopKind, ShareTab, StickerTab, Then};
 use crate::giphy::{self, FeedView, Frames, Lookup};
 use crate::icons::Icon;
 use crate::markdown;
@@ -30,10 +27,7 @@ const WIDE: f32 = 720.0 - 44.0;
 fn is_wide(m: &Modal) -> bool {
     matches!(
         m,
-        Modal::EditChannel { .. }
-            | Modal::Reports { .. }
-            | Modal::Share { .. }
-            | Modal::Player { .. }
+        Modal::EditChannel { .. } | Modal::Share { .. } | Modal::Player { .. } | Modal::Task(_)
     )
 }
 
@@ -138,7 +132,6 @@ fn body(ui: &mut Ui, core: &mut Core, m: &mut Modal, focus: bool, acts: &mut Act
             reason,
             detail,
         } => report(ui, core, *mid, reason, detail, acts),
-        Modal::Reports { sid } => reports(ui, core, *sid, acts, false),
         Modal::Requests { sid } => requests(ui, core, *sid, acts, false),
         Modal::Share {
             tab,
@@ -160,6 +153,7 @@ fn body(ui: &mut Ui, core: &mut Core, m: &mut Modal, focus: bool, acts: &mut Act
         }
         Modal::NewDevice => super::security::new_device(ui, core, acts),
         Modal::Security { uid } => super::security::number(ui, core, *uid, acts),
+        Modal::Task(d) => super::tasks::task_dialog(ui, core, d, focus, acts),
         Modal::Confirm {
             title,
             text,
@@ -261,7 +255,13 @@ pub(super) fn submitted(ui: &Ui, resp: &egui::Response) -> bool {
     resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
 }
 
-pub(super) fn select(ui: &mut Ui, id: &'static str, label: &str, value: &mut usize, options: &[&str]) -> bool {
+pub(super) fn select(
+    ui: &mut Ui,
+    id: &'static str,
+    label: &str,
+    value: &mut usize,
+    options: &[&str],
+) -> bool {
     if !label.is_empty() {
         ui.label(
             egui::RichText::new(label.to_uppercase())
@@ -450,20 +450,7 @@ fn new_channel(
     let server = core.server(sid).map(|s| s.name.clone()).unwrap_or_default();
     widgets::sub(ui, &tf!("modal.in_server", server = server));
     ui.add_space(12.0);
-    let mut k = usize::from(*kind == ChannelKind::Voice);
-    if select(
-        ui,
-        "new-channel-kind",
-        t!("modal.kind_label"),
-        &mut k,
-        &[t!("modal.kind_text"), t!("modal.kind_voice")],
-    ) {
-        *kind = if k == 1 {
-            ChannelKind::Voice
-        } else {
-            ChannelKind::Text
-        };
-    }
+    kind_select(ui, "new-channel-kind", kind);
     let r = widgets::field(ui, t!("modal.channel_name"), name, 100, false);
     if focus {
         r.request_focus();
@@ -508,20 +495,7 @@ fn quick_channel(
     );
     ui.add_space(12.0);
     if mixed {
-        let mut k = usize::from(*kind == ChannelKind::Voice);
-        if select(
-            ui,
-            "quick-channel-kind",
-            t!("modal.kind_label"),
-            &mut k,
-            &[t!("modal.kind_text"), t!("modal.kind_voice")],
-        ) {
-            *kind = if k == 1 {
-                ChannelKind::Voice
-            } else {
-                ChannelKind::Text
-            };
-        }
+        kind_select(ui, "quick-channel-kind", kind);
     }
     let r = widgets::field(ui, t!("modal.channel_name"), name, 100, false);
     if focus {
@@ -560,7 +534,29 @@ pub(super) fn quick_title(mixed: bool, kind: ChannelKind) -> &'static str {
     match (mixed, kind) {
         (true, _) => t!("modal.quick_channel_category"),
         (false, ChannelKind::Voice) => t!("modal.quick_channel_voice"),
+        (false, ChannelKind::Tasks) => t!("modal.quick_channel_tasks"),
         (false, _) => t!("modal.quick_channel_text"),
+    }
+}
+
+/// The kinds a new channel may be, in the order the choice shows them.
+const KINDS: [ChannelKind; 3] = [ChannelKind::Text, ChannelKind::Voice, ChannelKind::Tasks];
+
+/// "Tipo": text, voice or a board of tasks.
+fn kind_select(ui: &mut Ui, id: &'static str, kind: &mut ChannelKind) {
+    let mut k = KINDS.iter().position(|x| x == kind).unwrap_or(0);
+    if select(
+        ui,
+        id,
+        t!("modal.kind_label"),
+        &mut k,
+        &[
+            t!("modal.kind_text"),
+            t!("modal.kind_voice"),
+            t!("modal.kind_tasks"),
+        ],
+    ) {
+        *kind = KINDS[k];
     }
 }
 
@@ -591,11 +587,15 @@ fn edit_channel(
     };
     let Some(c) = s.channel(cid) else { return };
     let voice = c.is_voice();
+    let tasks = c.is_tasks();
+    let messages = c.has_messages();
     widgets::h3(ui, t!("modal.edit_channel_title"));
     widgets::sub(
         ui,
         if voice {
             t!("modal.voice_channel")
+        } else if tasks {
+            t!("modal.tasks_channel")
         } else {
             t!("modal.text_channel")
         },
@@ -605,7 +605,7 @@ fn edit_channel(
     if focus {
         r.request_focus();
     }
-    if !voice {
+    if messages {
         widgets::field(ui, t!("modal.topic"), topic, 1024, false);
     }
     widgets::field(ui, t!("modal.category"), category, 100, false);
@@ -618,7 +618,7 @@ fn edit_channel(
         && !busy
     {
         let mut body = json!({ "name": name.trim(), "category": category.trim() });
-        if !voice {
+        if messages {
             body["topic"] = json!(topic.trim());
         }
         acts.later(move |c| {
@@ -638,6 +638,12 @@ fn edit_channel(
             &[
                 (P_VIEW, t!("modal.perm_view")),
                 (P_CONNECT, t!("modal.perm_connect")),
+            ]
+        } else if tasks {
+            // On a board, sending is editing its tasks (worker/src/tasks.rs).
+            &[
+                (P_VIEW, t!("modal.perm_view")),
+                (P_SEND, t!("modal.perm_edit_tasks")),
             ]
         } else {
             &[
@@ -879,13 +885,20 @@ fn profile(ui: &mut Ui, core: &Core, uid: i64, acts: &mut Acts) {
                     });
                 }
             } else {
-                ui.horizontal(|ui| {
-                    let n = if friend { 2.0 } else { 3.0 };
-                    ui.add_space(((ui.available_width() - n * 120.0) / 2.0).max(0.0));
-                    if Button::primary(t!("modal.message_btn")).show(ui).clicked() {
-                        acts.later(move |c| c.open_dm(uid));
-                    }
-                    if !friend && Button::ghost(t!("modal.add_friend_btn")).show(ui).clicked() {
+                #[derive(Clone, Copy)]
+                enum Choice {
+                    Message,
+                    Friend,
+                    Block,
+                }
+                let mut row = vec![(Button::primary(t!("modal.message_btn")), Choice::Message)];
+                if !friend {
+                    row.push((Button::ghost(t!("modal.add_friend_btn")), Choice::Friend));
+                }
+                row.push((Button::ghost(t!("modal.block")), Choice::Block));
+                match widgets::centered_buttons(ui, row) {
+                    Some(Choice::Message) => acts.later(move |c| c.open_dm(uid)),
+                    Some(Choice::Friend) => {
                         let name = u.username.clone();
                         acts.later(move |c| {
                             c.call(
@@ -895,17 +908,16 @@ fn profile(ui: &mut Ui, core: &Core, uid: i64, acts: &mut Acts) {
                             )
                         });
                     }
-                    if Button::ghost(t!("modal.block")).show(ui).clicked() {
-                        acts.later(move |c| {
-                            c.confirm(
-                                t!("modal.block"),
-                                t!("modal.block_body"),
-                                t!("modal.block"),
-                                Action::Block(uid),
-                            )
-                        });
-                    }
-                });
+                    Some(Choice::Block) => acts.later(move |c| {
+                        c.confirm(
+                            t!("modal.block"),
+                            t!("modal.block_body"),
+                            t!("modal.block"),
+                            Action::Block(uid),
+                        )
+                    }),
+                    None => {}
+                }
             }
             // The end-to-end encryption with them (ui/security.rs).
             ui.add_space(8.0);
@@ -970,41 +982,31 @@ fn profile(ui: &mut Ui, core: &Core, uid: i64, acts: &mut Acts) {
     }
     if !me && uid != s.owner_id && (s.can(P_KICK) || s.can(P_BAN)) {
         widgets::divider(ui);
-        ui.vertical_centered(|ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(((ui.available_width() - 180.0) / 2.0).max(0.0));
-                if s.can(P_KICK)
-                    && Button::danger(t!("modal.kick_btn"))
-                        .small()
-                        .show(ui)
-                        .clicked()
-                {
-                    acts.later(move |c| {
-                        c.confirm(
-                            t!("modal.kick_title"),
-                            t!("modal.kick_body"),
-                            t!("modal.kick_btn"),
-                            Action::Kick { sid, uid },
-                        )
-                    });
-                }
-                if s.can(P_BAN)
-                    && Button::danger(t!("modal.ban_btn"))
-                        .small()
-                        .show(ui)
-                        .clicked()
-                {
-                    acts.later(move |c| {
-                        c.confirm(
-                            t!("modal.ban_title"),
-                            t!("modal.ban_body"),
-                            t!("modal.ban_btn"),
-                            Action::Ban { sid, uid },
-                        )
-                    });
-                }
-            });
-        });
+        // Each button with its confirmation: title, text, button, action.
+        let mut row = Vec::new();
+        if s.can(P_KICK) {
+            let kick = t!("modal.kick_btn");
+            let confirm = (
+                t!("modal.kick_title"),
+                t!("modal.kick_body"),
+                kick,
+                Action::Kick { sid, uid },
+            );
+            row.push((Button::danger(kick).small(), confirm));
+        }
+        if s.can(P_BAN) {
+            let ban = t!("modal.ban_btn");
+            let confirm = (
+                t!("modal.ban_title"),
+                t!("modal.ban_body"),
+                ban,
+                Action::Ban { sid, uid },
+            );
+            row.push((Button::danger(ban).small(), confirm));
+        }
+        if let Some((title, body, label, action)) = widgets::centered_buttons(ui, row) {
+            acts.later(move |c| c.confirm(title, body, label, action));
+        }
     }
 }
 
@@ -1070,14 +1072,12 @@ fn report(
     });
 }
 
-pub(super) fn reports(ui: &mut Ui, core: &Core, sid: i64, acts: &mut Acts, in_page: bool) {
+/// The reports of messages in a server, in its settings' "Denúncias".
+pub(super) fn reports(ui: &mut Ui, core: &Core, sid: i64, acts: &mut Acts) {
     let Some(s) = core.server(sid) else {
         acts.later(Core::close_modal);
         return;
     };
-    if !in_page {
-        widgets::h3(ui, t!("modal.reports_title"));
-    }
     let n = s.reports.len();
     let count = match n {
         0 => t!("modal.reports_none_pending").to_owned(),
@@ -1217,13 +1217,6 @@ pub(super) fn reports(ui: &mut Ui, core: &Core, sid: i64, acts: &mut Acts, in_pa
                 });
             });
         ui.add_space(10.0);
-    }
-    if !in_page {
-        foot(ui, |ui| {
-            if Button::ghost(t!("common.close")).show(ui).clicked() {
-                acts.later(Core::close_modal);
-            }
-        });
     }
 }
 
@@ -1590,6 +1583,15 @@ pub fn pop(ctx: &egui::Context, core: &mut Core, acts: &mut Acts) {
         ),
         PopKind::InkClear(_) => (222.0, 2.0 * 34.0 + 12.0),
         PopKind::InkWho(_) => (PERSON_W + 12.0, 2.0 * PERSON_ROW_H + 12.0),
+        PopKind::Image { .. } => (222.0, 3.0 * 34.0 + 12.0),
+        PopKind::Bucket { cid, iid } => (
+            222.0,
+            super::tasks::bucket_menu_rows(core, cid, &iid) as f32 * 34.0 + 12.0,
+        ),
+        PopKind::TaskCard { cid, .. } => (
+            222.0,
+            super::tasks::card_menu_rows(core, cid) as f32 * 34.0 + 12.0,
+        ),
     };
     let x = p
         .anchor
@@ -1634,6 +1636,15 @@ pub fn pop(ctx: &egui::Context, core: &mut Core, acts: &mut Acts) {
                     PopKind::InkColor => super::ink::color_pop(ui, core, acts),
                     PopKind::InkClear(s) => super::ink::clear_pop(ui, core, s, acts),
                     PopKind::InkWho(s) => super::ink::who_pop(ui, core, s, acts),
+                    PopKind::Image { mid, index } => {
+                        super::chat::image_menu(ui, core, mid, index, acts)
+                    }
+                    PopKind::Bucket { cid, iid } => {
+                        super::tasks::bucket_menu(ui, core, cid, &iid, acts)
+                    }
+                    PopKind::TaskCard { cid, iid } => {
+                        super::tasks::card_menu(ui, core, cid, &iid, acts)
+                    }
                 });
         });
     if resp.response.clicked_elsewhere()
@@ -1661,21 +1672,42 @@ const PERSON_LABEL_H: f32 = 20.0;
 const PERSON_SLIDER_H: f32 = 26.0;
 const PERSON_GAP: f32 = 8.0;
 
-/// How tall the menu of `uid` is: their voice, and the sound of their
-/// screen share while they share.
+/// Whether the menu of `uid` has "Mensagem": not for me, nor for someone
+/// I blocked (their profile has none either).
+fn person_messages(core: &Core, uid: i64) -> bool {
+    uid != core.me_id() && !core.blocks.contains(&uid)
+}
+
+/// How tall the menu of `uid` is: "Mensagem", their voice, and the sound
+/// of their screen share while they share.
 fn person_height(core: &Core, uid: i64) -> f32 {
     let block = PERSON_ROW_H + PERSON_LABEL_H + PERSON_SLIDER_H;
+    let message = if person_messages(core, uid) {
+        PERSON_ROW_H + PERSON_GAP + 1.0
+    } else {
+        0.0
+    };
     let screen = if core.shares_screen(uid) {
         PERSON_GAP + 1.0 + block
     } else {
         0.0
     };
-    PERSON_TITLE_H + block + screen + PERSON_GAP
+    PERSON_TITLE_H + message + block + screen + PERSON_GAP
 }
 
-/// Silence or turn up or down `uid` here, as Discord's right click does:
-/// their voice, and apart from it the PC's sound of their screen share.
-/// Only on this PC; the others hear them as before.
+/// The line between the groups of the menu of someone in a call, after
+/// `PERSON_GAP`.
+fn person_line(ui: &mut Ui) {
+    ui.add_space(PERSON_GAP);
+    let (line, _) = ui.allocate_exact_size(vec2(PERSON_W, 1.0), Sense::hover());
+    ui.painter()
+        .hline(line.x_range(), line.center().y, Stroke::new(1.0, BG4()));
+}
+
+/// The menu of someone in a call, as Discord's right click has it: a
+/// message to them, then how loud they play here (their voice, and apart
+/// from it the PC's sound of their screen share). The sound is only on this
+/// PC; the others hear them as before.
 fn person_menu(ui: &mut Ui, core: &Core, uid: i64, acts: &mut Acts) {
     ui.set_width(PERSON_W);
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -1692,6 +1724,17 @@ fn person_menu(ui: &mut Ui, core: &Core, uid: i64, acts: &mut Acts) {
         galley,
         TEXT(),
     );
+    if person_messages(core, uid) {
+        if menu_action(ui, t!("modal.message_btn")) {
+            // The conversation opens in the window, not over the call.
+            super::stage::set_fullscreen(ui.ctx(), false);
+            acts.later(move |c| {
+                c.pop = None;
+                c.open_dm(uid);
+            });
+        }
+        person_line(ui);
+    }
     let set = move |acts: &mut Acts, audio: crate::prefs::PersonAudio, keep: bool| {
         acts.later(move |c| c.set_person_audio(uid, audio, keep));
     };
@@ -1717,10 +1760,7 @@ fn person_menu(ui: &mut Ui, core: &Core, uid: i64, acts: &mut Acts) {
         );
     }
     if core.shares_screen(uid) {
-        ui.add_space(PERSON_GAP);
-        let (line, _) = ui.allocate_exact_size(vec2(PERSON_W, 1.0), Sense::hover());
-        ui.painter()
-            .hline(line.x_range(), line.center().y, Stroke::new(1.0, BG4()));
+        person_line(ui);
         if menu_check(ui, t!("modal.mute_stream"), audio.screen_muted) {
             set(
                 acts,
@@ -1749,6 +1789,27 @@ fn person_menu(ui: &mut Ui, core: &Core, uid: i64, acts: &mut Acts) {
         }
     }
     ui.add_space(PERSON_GAP);
+}
+
+/// A menu row that does something, as wide as `menu_check`'s and lit the
+/// same way. Returns whether it was clicked.
+fn menu_action(ui: &mut Ui, text: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(PERSON_W, PERSON_ROW_H), Sense::click());
+    crate::smoke::target(|| format!("menu:{text}"), rect);
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(RADIUS_SM), ACCENT_2());
+    }
+    ui.painter().text(
+        pos2(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        theme::body(),
+        if hovered { Color32::WHITE } else { TEXT() },
+    );
+    resp.clicked()
 }
 
 /// A menu row with a box to tick at its right. Returns whether it was
@@ -1931,7 +1992,11 @@ fn server_menu_groups(core: &Core, s: &Server) -> Vec<Vec<Entry>> {
         first.push(Entry::NewChannel);
         first.push(Entry::NewCategory);
     }
-    let mut groups = vec![first, vec![Entry::Notify], vec![Entry::Nick, Entry::HideMuted]];
+    let mut groups = vec![
+        first,
+        vec![Entry::Notify],
+        vec![Entry::Nick, Entry::HideMuted],
+    ];
     if s.owner_id != core.me_id() {
         groups.push(vec![Entry::Leave]);
     }
@@ -1996,7 +2061,12 @@ fn server_menu(ui: &mut Ui, core: &Core, width: f32, acts: &mut Acts) {
                     false,
                     Trail::Check(core.hides_muted(sid)),
                 ),
-                Entry::Leave => (Icon::LogOut, t!("modal.leave_server_title"), true, Trail::None),
+                Entry::Leave => (
+                    Icon::LogOut,
+                    t!("modal.leave_server_title"),
+                    true,
+                    Trail::None,
+                ),
             };
             if !drop_row(ui, Some(icon), text, danger, trail) {
                 continue;
@@ -2085,13 +2155,15 @@ fn drop_row(ui: &mut Ui, icon: Option<Icon>, text: &str, danger: bool, trail: Tr
     let right = rect.right() - 10.0;
     let text_w = (right - x - 26.0).max(20.0);
     let galley = ui.painter().layout_job({
-        let mut job =
-            egui::text::LayoutJob::simple_singleline(text.to_owned(), theme::body(), ink);
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), theme::body(), ink);
         job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
         job
     });
-    ui.painter()
-        .galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, ink);
+    ui.painter().galley(
+        pos2(x, rect.center().y - galley.size().y / 2.0),
+        galley,
+        ink,
+    );
     match trail {
         Trail::None => {}
         Trail::Chevron => {
@@ -2156,7 +2228,13 @@ fn channel_menu(ui: &mut Ui, core: &Core, cid: i64, acts: &mut Acts) {
     }
     drop_line(ui);
     let muted = core.channel_muted(cid);
-    if drop_row(ui, None, t!("server.mute_channel"), false, Trail::Check(muted)) {
+    if drop_row(
+        ui,
+        None,
+        t!("server.mute_channel"),
+        false,
+        Trail::Check(muted),
+    ) {
         acts.later(move |c| c.toggle_mute_channel(cid));
     }
     if manages_channel(core, cid) {
@@ -2186,10 +2264,22 @@ fn rail_menu(ui: &mut Ui, core: &Core, sid: i64, acts: &mut Acts) {
     }
     drop_line(ui);
     let muted = core.server_muted(sid);
-    if drop_row(ui, None, t!("server.mute_server"), false, Trail::Check(muted)) {
+    if drop_row(
+        ui,
+        None,
+        t!("server.mute_server"),
+        false,
+        Trail::Check(muted),
+    ) {
         acts.later(move |c| c.toggle_mute_server(sid));
     }
-    if drop_row(ui, None, t!("server.notify_settings"), false, Trail::Chevron) {
+    if drop_row(
+        ui,
+        None,
+        t!("server.notify_settings"),
+        false,
+        Trail::Chevron,
+    ) {
         acts.later(move |c| c.open_notify_settings(sid));
     }
 }

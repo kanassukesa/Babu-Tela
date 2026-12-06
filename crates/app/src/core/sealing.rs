@@ -45,6 +45,16 @@ impl Core {
                 for sid in ids {
                     self.members_check(sid);
                 }
+                // A board of tasks on screen waited for these keys, and
+                // others' boards for their key to be passed on.
+                if let Some(cid) = self
+                    .current_channel()
+                    .filter(|(_, c)| c.is_tasks())
+                    .map(|(_, c)| c.id)
+                {
+                    self.load_board(cid);
+                }
+                self.share_queued();
             }
             State::NeedsDevice => {
                 self.ask_for_keys();
@@ -181,6 +191,8 @@ impl Core {
         for m in expiring {
             self.schedule_expiry(&m);
         }
+        // The boards' items that waited on the same (core/tasks.rs).
+        self.reopen_boards();
         need.record |= self.e2e.record_behind();
         self.fetch_keys(need);
     }
@@ -367,6 +379,7 @@ impl Core {
             u: m.author_id(),
             x: m.content.chars().take(QUOTE_LEN).collect(),
             st: m.sticker.clone(),
+            v: m.voice().map(|v| v.ms),
         }
     }
 
@@ -450,6 +463,7 @@ impl Core {
                 k: kind.to_owned(),
                 fk: key.as_ref().map(e2e::FileKey::encoded).unwrap_or_default(),
                 d: a.direct.clone(),
+                v: a.voice.as_ref().map(e2e::msg::VoiceRef::new),
             });
             match &a.direct {
                 Some(d) => server.push(json!({ "direct": d.id })),
@@ -523,10 +537,19 @@ impl Core {
             let _ = tokio::fs::create_dir_all(&dir).await;
             let path = dir.join(name);
             match api.save_to(&a.url, &path, None).await {
-                Ok(()) => match open::that_detached(&path) {
-                    Ok(()) => Msg::Toast(String::new()),
-                    Err(e) => Msg::Toast(crate::tf!("core.open_failed", name = a.name, e = e)),
-                },
+                Ok(()) => {
+                    // Windows takes a moment to hand it over: not on the
+                    // runtime's own threads.
+                    let opened = tokio::task::spawn_blocking(move || {
+                        crate::winsys::shell_open(&path).map_err(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                    match opened {
+                        Ok(()) => Msg::Toast(String::new()),
+                        Err(e) => Msg::Toast(crate::tf!("core.open_failed", name = a.name, e = e)),
+                    }
+                }
                 Err(e) => Msg::Toast(crate::tf!("core.download_failed", name = a.name, e = e)),
             }
         });

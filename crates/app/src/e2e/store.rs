@@ -62,6 +62,11 @@ pub struct Saved {
     /// the new one to compare with its own (never kept on disk).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<super::record::Head>,
+    /// The keys of the boards of tasks this PC opened (tasks.rs), by the
+    /// board's id. Not sent to a new PC: the server keeps a copy of each
+    /// sealed for the account.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub boards: HashMap<String, Vec<super::tasks::BoardKey>>,
 }
 
 impl Saved {

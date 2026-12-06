@@ -18,6 +18,7 @@ macro_rules! logln {
     };
 }
 
+mod clip;
 mod core;
 mod devices;
 mod direct;
@@ -72,6 +73,8 @@ struct App {
     last_frame: Option<std::time::Instant>,
     last_frame_nr: Option<u64>,
     cap: FrameCap,
+    /// Ctrl+C, Ctrl+X and Ctrl+V, made the clipboard's events (clip.rs).
+    keys: clip::Keys,
 }
 
 /// When the window still has to maximize: it opens maximized, except in a
@@ -203,6 +206,9 @@ impl eframe::App for App {
             // frame may take more than one pass).
             probe::since("ui.desenho", started);
             probe::count("ui.passadas", 1);
+            // How many textures egui keeps, against `VIEWS`.
+            let textures = ui.ctx().tex_manager().read().num_allocated();
+            probe::record("ui.texturas", textures as f64);
             if self.last_frame.is_none()
                 && let Some(at) = probe::STARTED.get()
             {
@@ -222,24 +228,33 @@ impl eframe::App for App {
         theme::BG0().to_normalized_gamma_f32()
     }
 
+    /// The clipboard's keys become egui's clipboard events here, a paste
+    /// deciding what it brings (ui/chat.rs `paste`), before egui sees them.
+    ///
     /// Measuring, the test windows ignore the mouse: someone using the PC
     /// meanwhile must not click through what is being measured. A test's
-    /// own pointing and typing (`click:` and the like) goes in here.
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
-        let Some(smoke) = &mut self.smoke else { return };
-        if probe::on() {
-            raw.events.retain(|e| {
-                !matches!(
-                    e,
-                    egui::Event::PointerMoved(_)
-                        | egui::Event::MouseMoved(_)
-                        | egui::Event::PointerButton { .. }
-                        | egui::Event::PointerGone
-                        | egui::Event::MouseWheel { .. }
-                )
-            });
+    /// own pointing and typing (`click:` and the like) goes in here too,
+    /// ahead of the clipboard's keys, so a test's Ctrl+V goes the same way.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(smoke) = &mut self.smoke {
+            if probe::on() {
+                raw.events.retain(|e| {
+                    !matches!(
+                        e,
+                        egui::Event::PointerMoved(_)
+                            | egui::Event::MouseMoved(_)
+                            | egui::Event::PointerButton { .. }
+                            | egui::Event::PointerGone
+                            | egui::Event::MouseWheel { .. }
+                    )
+                });
+            }
+            smoke.feed(raw);
         }
-        smoke.feed(raw);
+        let core = &mut self.core;
+        self.keys.translate(&mut raw.events, |plain, again| {
+            ui::chat::paste(ctx, core, plain, again)
+        });
     }
 }
 
@@ -264,6 +279,10 @@ fn window_icon() -> Option<egui::IconData> {
 ///   few MB, and the rest of a block sat committed in the process (180 MB
 ///   of private memory). `BABUTELA_TESTE_GPU=desempenho` keeps it, to
 ///   compare.
+/// - On Direct3D 12, wgpu makes room up front for `max_non_sampler_bindings`
+///   views at once, in one descriptor heap the driver keeps in the app's
+///   memory: a million by default, 32 bytes each on NVIDIA. egui takes one
+///   per texture it has, so [`VIEWS`] is plenty.
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
     use eframe::wgpu::{Backends, DeviceDescriptor, MemoryHints};
@@ -279,9 +298,12 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         setup.instance_descriptor.backends = Backends::DX12;
     }
     let base = setup.device_descriptor.clone();
-    setup.device_descriptor = Arc::new(move |adapter| DeviceDescriptor {
-        memory_hints: hints.clone(),
-        ..base(adapter)
+    setup.device_descriptor = Arc::new(move |adapter| {
+        let mut descriptor: DeviceDescriptor = base(adapter);
+        descriptor.memory_hints = hints.clone();
+        let limits = &mut descriptor.required_limits;
+        limits.max_non_sampler_bindings = limits.max_non_sampler_bindings.min(VIEWS);
+        descriptor
     });
     // The surface stays at egui's two frames in flight: one (its "low
     // latency" setting) measured the same glass-to-glass (11 to 12 ms) and
@@ -291,6 +313,22 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         ..Default::default()
     }
 }
+
+/// How many textures egui's device can have bound at once on Direct3D 12
+/// (`wgpu_options`): 2 MB of descriptors on NVIDIA, where wgpu's default
+/// of a million took 31 MB. egui binds one per texture.
+///
+/// The number cannot follow what the app uses. A shader-visible descriptor
+/// heap has a fixed size, only one is bound at a time, and switching to
+/// another may make the GPU wait until it is idle (Microsoft's "Shader
+/// Visible Descriptor Heaps"); wgpu makes its one heap when the device is
+/// created (gfx-rs/wgpu#7680 would size them per command buffer). So what
+/// keeps textures keeps within it. The pictures, whose only bound was
+/// time, keep to half of it (images.rs); the stickers have a budget of
+/// pixels, and the slides go within a minute of being last drawn.
+/// `cargo xtask medir` records how many there are (`ui.texturas`): 18 in a
+/// chat, 54 with the sticker picker open.
+pub(crate) const VIEWS: u32 = 65_536;
 
 /// Whether Direct3D 12 sees a GPU that is not Windows' software one (old
 /// GPUs and drivers have none; wgpu then picks between Vulkan and OpenGL).
@@ -423,6 +461,11 @@ fn main() {
         viewport,
         centered: true,
         wgpu_options: wgpu_options(),
+        // Ctrl+C, Ctrl+X and Ctrl+V come as plain keys, and the app makes
+        // the clipboard's events from them (`raw_input_hook`, clip.rs):
+        // egui-winit's own pastes only text, and a Ctrl+V of files copied
+        // in Explorer never even reached the app.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     // Every call to the server runs on `rt`, which lives for as long as the
@@ -503,6 +546,7 @@ fn main() {
                 last_frame: None,
                 last_frame_nr: None,
                 cap: FrameCap::new(),
+                keys: clip::Keys::default(),
             }))
         }),
     );

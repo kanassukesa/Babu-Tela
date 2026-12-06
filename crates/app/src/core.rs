@@ -31,7 +31,9 @@ use crate::shell::Shell;
 use crate::sounds::{Cue, Sounds};
 use crate::voice::Voice;
 
+pub mod memo;
 mod sealing;
+pub mod tasks;
 
 /// How long a toast stays up.
 const TOAST_FOR: Duration = Duration::from_secs(4);
@@ -154,6 +156,8 @@ pub struct PendingFile {
     pub direct: bool,
     /// The key it went up encrypted with, along with `uploaded`.
     pub key: Option<crate::e2e::FileKey>,
+    /// A voice message recorded here (core/memo.rs): its length and shape.
+    pub voice: Option<VoiceNote>,
 }
 
 /// A message's file saved where the person chose ("Baixar"), or on its way
@@ -351,9 +355,6 @@ pub enum Modal {
         reason: usize,
         detail: String,
     },
-    Reports {
-        sid: i64,
-    },
     /// Who asked to join this private server.
     Requests {
         sid: i64,
@@ -400,6 +401,8 @@ pub enum Modal {
     Music {
         link: String,
     },
+    /// A task of a board, open to see and change (core/tasks.rs).
+    Task(Box<tasks::TaskDialog>),
 }
 
 /// The share picker's tabs.
@@ -451,6 +454,12 @@ pub enum Action {
     CancelDownload(u128),
     /// The app opens again (a setting read at the start: Tor).
     Restart,
+    /// A task, or a column with its tasks, of board `cid` goes (its id,
+    /// the 16 bytes).
+    DeleteTaskItem {
+        cid: i64,
+        iid: [u8; 16],
+    },
 }
 
 /// The sections of a server's settings.
@@ -513,6 +522,22 @@ pub enum PopKind {
     InkColor,
     InkClear(crate::ink::Surface),
     InkWho(crate::ink::Surface),
+    /// A picture in a conversation (a right click on it): the `index`-th
+    /// file of message `mid`.
+    Image {
+        mid: i64,
+        index: usize,
+    },
+    /// A column of board `cid` (its "…"), or a task's card (a right click
+    /// on it): `iid` is its id, the 16 bytes.
+    Bucket {
+        cid: i64,
+        iid: [u8; 16],
+    },
+    TaskCard {
+        cid: i64,
+        iid: [u8; 16],
+    },
 }
 
 /// What the sticker picker shows while nothing is searched for.
@@ -581,6 +606,19 @@ pub enum Msg {
         name: String,
         result: Result<PathBuf, String>,
     },
+    /// A picture pasted (Ctrl+V), written where it waits for the message,
+    /// or why not.
+    Pasted(Result<PathBuf, String>),
+    /// How the recording of voice message `id` ended (core/memo.rs).
+    Memo {
+        id: u64,
+        ended: crate::voice::memo::Ended,
+    },
+    /// A message's picture on the clipboard ("Copiar imagem"), or why not.
+    Copied {
+        url: String,
+        result: Result<(), String>,
+    },
     /// Where this PC stands with the account's keys (e2e/).
     E2e(crate::e2e::State),
     /// Keys that messages waited for arrived: they open now.
@@ -605,6 +643,21 @@ pub enum Msg {
     Expire {
         cid: i64,
         id: i64,
+    },
+    /// A board of tasks came, its key set up (core/tasks.rs).
+    Board {
+        cid: i64,
+        result: Result<tasks::Loaded, String>,
+    },
+    /// The key of board `cid` was passed on, or its copies for me taken,
+    /// without loading it.
+    BoardKeys(i64),
+    /// A save of a board's item came back: `seq` is the edit it carried.
+    TaskSaved {
+        cid: i64,
+        iid: String,
+        seq: u64,
+        result: Result<tasks::Saved, String>,
     },
 }
 
@@ -713,6 +766,9 @@ pub enum Then {
     /// My favourite stickers, as the server keeps them now; the list
     /// before the change comes back should it fail.
     Stickers(Vec<String>),
+    /// A move or a deletion on board `cid`: what the server did (its
+    /// failure loads the board again, undoing what showed meanwhile).
+    Board(i64),
 }
 
 /// Where the error of a call goes.
@@ -768,6 +824,17 @@ pub struct Core {
     day_done: i64,
     /// Messages whose time to go is already waited for (`schedule_expiry`).
     expiring: HashSet<i64>,
+    /// The boards of tasks opened, by channel (core/tasks.rs).
+    pub boards: HashMap<i64, tasks::Board>,
+    /// The number of the last edit of an item of a board.
+    task_seq: u64,
+    /// Items of boards waiting for their key or their author's identity,
+    /// to say whether they assign me something; and the boards whose
+    /// keys were asked for them.
+    waiting: Vec<(i64, tasks::Wire)>,
+    keys_asked: HashSet<i64>,
+    /// Boards whose key someone asked for before this PC had its keys.
+    boards_wanted: HashSet<i64>,
 
     pub phase: Phase,
     /// The sign-in with Google under way (the browser is open).
@@ -797,6 +864,20 @@ pub struct Core {
     pub reply: Option<Message>,
     pub editing: Option<Editing>,
     pub files: Vec<PendingFile>,
+    /// Pictures being read off the clipboard (Ctrl+V) for the next message.
+    pub pasting: usize,
+    /// Messages' pictures being put on the clipboard ("Copiar imagem"), by
+    /// address.
+    pub copying: HashSet<String>,
+    /// Where pasted pictures wait for their message (clip.rs `dir`), and
+    /// those of each send still going: they go once the server has it
+    /// (`forget_pasted`).
+    paste_dir: PathBuf,
+    pasted_sends: HashMap<u64, Vec<PathBuf>>,
+    /// The voice message being recorded, or waiting in its composer to go
+    /// (core/memo.rs), and the number of the last one.
+    pub memo: Option<memo::Memo>,
+    memo_seq: u64,
     /// The composer's "Enviar direto": the files waiting go straight to
     /// whoever downloads them, not to the server.
     pub direct_send: bool,
@@ -936,7 +1017,7 @@ fn reveal(path: PathBuf, folder: bool) {
                 .spawn()
                 .map(drop)
         } else {
-            open::that(&path)
+            crate::winsys::shell_open(&path)
         };
         if let Err(e) = opened {
             crate::logln!("baixados: não abri {}: {e}", path.display());
@@ -1146,6 +1227,13 @@ impl Core {
                 })
             },
         );
+        // Pictures pasted in an earlier run and left behind go after a while
+        // (clip.rs KEEP_FOR).
+        let paste_dir = crate::clip::dir(&shell);
+        {
+            let dir = paste_dir.clone();
+            rt.spawn_blocking(move || crate::clip::sweep(&dir));
+        }
         let mut core = Core {
             ctx,
             rt,
@@ -1173,6 +1261,11 @@ impl Core {
             day_round: 0,
             day_done: i64::MIN,
             expiring: HashSet::new(),
+            boards: HashMap::new(),
+            task_seq: 0,
+            waiting: Vec::new(),
+            keys_asked: HashSet::new(),
+            boards_wanted: HashSet::new(),
             phase: Phase::Waiting { retry: None },
             google: None,
             account: crate::google::Account::default(),
@@ -1195,6 +1288,12 @@ impl Core {
             reply: None,
             editing: None,
             files: Vec::new(),
+            pasting: 0,
+            copying: HashSet::new(),
+            paste_dir,
+            pasted_sends: HashMap::new(),
+            memo: None,
+            memo_seq: 0,
             direct_send: false,
             direct,
             saves: HashMap::new(),
@@ -1306,6 +1405,9 @@ impl Core {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle(msg);
         }
+        // A task's window: what changed on its board, and its edits once
+        // the typing stops (core/tasks.rs).
+        self.tick_task_dialog();
         self.watch_gate();
         self.resend_unconfirmed(false);
         self.media.tick();
@@ -1368,6 +1470,10 @@ impl Core {
             st.list.retain(|m| !(m.pending && m.id == temp));
         }
         self.toast(error);
+        // A voice message goes back to the bar it was recorded in.
+        let Some(files) = self.memo_back(cid, files) else {
+            return;
+        };
         let draft = self.drafts.entry(cid).or_default();
         if self.view.channel() == Some(cid) && draft.is_empty() {
             *draft = content;
@@ -1388,6 +1494,9 @@ impl Core {
             Msg::Done { then, err, res } => {
                 if let Then::Sent(id) = then {
                     self.sending.retain(|s| s.id != id);
+                    // On the server now (or lost with a session that ran
+                    // out): its pasted pictures are not needed here.
+                    self.forget_pasted(id, true);
                 }
                 self.done(then, err, res);
             }
@@ -1397,7 +1506,26 @@ impl Core {
                 content,
                 files,
                 error,
-            } => self.unsent(id, cid, content, files, error),
+            } => {
+                // Back to the composer: its pictures still go with it.
+                self.forget_pasted(id, false);
+                self.unsent(id, cid, content, files, error);
+            }
+            Msg::Pasted(result) => {
+                self.pasting = self.pasting.saturating_sub(1);
+                match result {
+                    Ok(path) => self.add_files(vec![path]),
+                    Err(e) => self.toast(crate::tf!("core.paste_failed", e = e)),
+                }
+            }
+            Msg::Memo { id, ended } => self.memo_ended(id, ended),
+            Msg::Copied { url, result } => {
+                self.copying.remove(&url);
+                match result {
+                    Ok(()) => self.toast(crate::t!("chat.image_copied")),
+                    Err(e) => self.toast(crate::tf!("chat.copy_failed", e = e)),
+                }
+            }
             Msg::Picked(Pick::Attach, paths) => self.add_files(paths),
             Msg::Picked(Pick::Avatar, paths) => {
                 if let Some(path) = paths.into_iter().next() {
@@ -1483,6 +1611,14 @@ impl Core {
                 }
             }
             Msg::Expire { cid, id } => self.expire(cid, id),
+            Msg::Board { cid, result } => self.board_loaded(cid, result),
+            Msg::BoardKeys(cid) => self.board_keys(cid),
+            Msg::TaskSaved {
+                cid,
+                iid,
+                seq,
+                result,
+            } => self.task_saved(cid, iid, seq, result),
         }
     }
 
@@ -1875,6 +2011,11 @@ impl Core {
         self.warned_old.clear();
         self.asked_with.clear();
         self.expiring.clear();
+        // The boards of tasks, opened with this account's keys.
+        self.boards.clear();
+        self.waiting.clear();
+        self.keys_asked.clear();
+        self.boards_wanted.clear();
         self.direct_send = false;
         self.gw.end();
         if let Some(task) = self.gw_task.take() {
@@ -1894,6 +2035,7 @@ impl Core {
         self.typing.clear();
         self.drafts.clear();
         self.files.clear();
+        self.cancel_memo();
         for s in self.sending.drain(..) {
             s.progress.cancel.store(true, Ordering::Relaxed);
         }
@@ -1925,6 +2067,10 @@ impl Core {
                     && let Some(st) = self.msgs.get_mut(&cid)
                 {
                     st.loading = false;
+                }
+                // The board as the server has it, in place of what showed.
+                if let Then::Board(cid) = &then {
+                    self.load_board(*cid);
                 }
                 // The favourite did not change after all.
                 if let Then::Stickers(before) = then {
@@ -2077,7 +2223,8 @@ impl Core {
                 }
                 self.toast("Pedido de amizade enviado.");
             }
-            Then::ReopenReports(sid) => self.open_modal(Modal::Reports { sid }),
+            // Back to the reports, where the confirmation took me from.
+            Then::ReopenReports(sid) => self.open_server_settings_at(sid, ServerTab::Reports),
             Then::RoleDeleted => {
                 if let Some(Modal::ServerSettings { role, .. }) = &mut self.modal {
                     *role = None;
@@ -2108,6 +2255,7 @@ impl Core {
                     );
                 }
             }
+            Then::Board(cid) => self.board_answer(cid, &value),
         }
     }
 
@@ -2517,6 +2665,10 @@ impl Core {
                 self.voice.leave(true, Cue::Disconnect);
                 self.toast(crate::t!("core.joined_elsewhere"));
             }
+            // The boards of tasks (core/tasks.rs).
+            "TASKS_ITEMS" | "TASKS_PLACE" | "TASKS_DELETE" | "TASKS_KEYS" | "TASKS_KEY_WANTED" => {
+                self.tasks_event(t, d)
+            }
             _ => {}
         }
     }
@@ -2537,6 +2689,11 @@ impl Core {
         self.index_users();
         self.msgs.clear();
         self.typing.clear();
+        // What the boards of tasks showed may be old: each loads again
+        // when it opens (the one on screen, below).
+        for b in self.boards.values_mut() {
+            b.stale = true;
+        }
         let mut v = self.view;
         if let Some(wanted) = self.wanted.take()
             && self.valid_view(wanted)
@@ -2608,12 +2765,18 @@ impl Core {
             }
             self.toast(text);
         }
+        // Who reads its boards of tasks, before and after (core/tasks.rs).
+        let readers_before = self.server(id).map(Self::readers_print);
+        let readers_after = Self::readers_print(&s);
         match self.servers.iter_mut().find(|x| x.id == id) {
             Some(slot) => *slot = s,
             None => self.servers.push(s),
         }
         self.index_users();
         self.members_check(id);
+        if readers_before.is_some_and(|b| b != readers_after) {
+            self.board_readers_changed(id);
+        }
         // In now, after asking with a signed invite: its owner.
         if let Some((secret, inv)) = self.asked_with.remove(&id) {
             self.invite_owner(id, secret, inv, false);
@@ -2651,6 +2814,7 @@ impl Core {
                 });
             }
         }
+        self.forget_lost_boards();
         self.check_modal();
     }
 
@@ -2666,6 +2830,7 @@ impl Core {
             self.modal = None;
             self.go_to(View::HOME);
         }
+        self.forget_lost_boards();
         self.check_modal();
     }
 
@@ -2806,7 +2971,11 @@ impl Core {
         let dm = self.dms.iter().position(|d| d.id == cid);
         // What this server was set to warn about, and whether the server or
         // the channel is silenced here.
-        let sid = self.servers.iter().find(|s| s.channel(cid).is_some()).map(|s| s.id);
+        let sid = self
+            .servers
+            .iter()
+            .find(|s| s.channel(cid).is_some())
+            .map(|s| s.id);
         let (level, silenced) = match sid {
             Some(sid) => (
                 self.notify_level(sid),
@@ -2843,6 +3012,11 @@ impl Core {
                 m.content.clone()
             } else if m.sticker.is_some() {
                 "Enviou uma figurinha".to_owned()
+            } else if let Some(v) = m.voice() {
+                crate::tf!(
+                    "memo.notification",
+                    time = crate::media::clock(f64::from(v.ms) / 1000.0)
+                )
             } else {
                 "Enviou um anexo".to_owned()
             };
@@ -3129,6 +3303,15 @@ impl Core {
                 channel: self.default_channel(s),
             };
         }
+        // The microphone does not stay on for a conversation left behind:
+        // what it recorded waits there.
+        if self
+            .memo
+            .as_ref()
+            .is_some_and(|m| Some(m.cid) != v.channel())
+        {
+            self.stop_memo();
+        }
         self.view = v;
         self.reply = None;
         self.editing = None;
@@ -3147,7 +3330,7 @@ impl Core {
             View::Home { channel: Some(c) } => Some(c),
             View::Server { .. } => self
                 .current_channel()
-                .filter(|(_, c)| !c.is_voice())
+                .filter(|(_, c)| c.has_messages())
                 .map(|(_, c)| c.id),
             _ => None,
         };
@@ -3156,6 +3339,19 @@ impl Core {
             self.set_badge(self.total_hot());
             if !self.msgs.contains_key(&cid) {
                 self.load_messages(cid, None);
+            }
+        }
+        // A board of tasks: what it has now, the first time and after the
+        // connection dropped.
+        let board = self
+            .current_channel()
+            .filter(|(_, c)| c.is_tasks())
+            .map(|(_, c)| c.id);
+        if let Some(cid) = board {
+            self.unread.remove(&cid);
+            self.set_badge(self.total_hot());
+            if self.boards.get(&cid).is_none_or(|b| !b.loaded || b.stale) {
+                self.load_board(cid);
             }
         }
         self.stick_bottom = true;
@@ -3306,11 +3502,14 @@ impl Core {
 
     pub fn open_modal(&mut self, m: Modal) {
         self.pop = None;
+        // A task's window going: what it still had goes too.
+        self.flush_task_dialog();
         self.modal = Some(m);
         self.modal_focus = true;
     }
 
     pub fn close_modal(&mut self) {
+        self.flush_task_dialog();
         self.modal = None;
     }
 
@@ -3409,9 +3608,9 @@ impl Core {
                 .current_server()
                 .is_none_or(|s| s.channel(*cid).is_none()),
             Some(Modal::ServerSettings { sid, .. })
-            | Some(Modal::Reports { sid })
             | Some(Modal::Requests { sid })
             | Some(Modal::NewChannel { sid, .. }) => self.server(*sid).is_none(),
+            Some(Modal::Task(d)) => !self.channel_exists(d.cid),
             _ => false,
         };
         if gone {
@@ -3482,6 +3681,9 @@ impl Core {
             Action::StopSharing(id) => self.direct.stop_sharing(&format!("{id:032x}")),
             Action::CancelDownload(id) => self.direct.cancel(&format!("{id:032x}")),
             Action::Restart => self.restart(),
+            Action::DeleteTaskItem { cid, iid } => {
+                self.delete_item(cid, &crate::e2e::tasks::id_text(&iid));
+            }
         }
     }
 
@@ -3751,7 +3953,7 @@ impl Core {
             return true;
         }
         self.current_channel()
-            .is_some_and(|(_, c)| !c.is_voice() && c.can(P_ATTACH))
+            .is_some_and(|(_, c)| c.has_messages() && c.can(P_ATTACH))
     }
 
     pub fn add_files(&mut self, paths: Vec<PathBuf>) {
@@ -3780,6 +3982,7 @@ impl Core {
                 uploaded: None,
                 direct: false,
                 key: None,
+                voice: None,
             });
         }
         self.focus_composer = true;
@@ -3829,33 +4032,66 @@ impl Core {
         });
     }
 
-    /// Ctrl+V in the composer: copied files, or a copied picture (a
-    /// screenshot, say), which becomes a PNG.
-    pub fn paste_files(&mut self) -> bool {
-        let Ok(mut clip) = arboard::Clipboard::new() else {
-            return false;
-        };
-        if let Ok(list) = clip.get().file_list()
-            && !list.is_empty()
-        {
-            self.add_files(list);
-            return true;
-        }
-        let Ok(img) = clip.get_image() else {
-            return false;
-        };
-        let Some(buffer) =
-            image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
-        else {
-            return false;
-        };
+    /// Ctrl+V of a picture (a screenshot, a picture copied in a browser):
+    /// read off the clipboard and written as a PNG on a thread of its own (a
+    /// big screenshot takes a moment), then on the next message like any
+    /// file (`Msg::Pasted`).
+    pub fn paste_image(&mut self) {
+        let dir = self.paste_dir.clone();
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let path = std::env::temp_dir().join(format!("imagem-{stamp}.png"));
-        if buffer.save(&path).is_ok() {
-            self.add_files(vec![path]);
-            return true;
+        let name = format!("{}-{stamp}.png", crate::t!("core.pasted_image"));
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.pasting += 1;
+        self.rt.spawn_blocking(move || {
+            let _ = tx.send(Msg::Pasted(crate::clip::save_image(&dir, &name)));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The X on a file waiting to go: it no longer goes, and a pasted
+    /// picture is deleted.
+    pub fn remove_file(&mut self, i: usize) {
+        if i < self.files.len() {
+            let f = self.files.remove(i);
+            crate::clip::forget(&self.paste_dir, &f.path);
         }
-        false
+    }
+
+    /// A send's pasted pictures: deleted when it is done (`gone`), or only
+    /// no longer tied to it (back in the composer). One sent directly is
+    /// served from here, so it stays (clip.rs `sweep` takes it later).
+    fn forget_pasted(&mut self, send: u64, gone: bool) {
+        let Some(paths) = self.pasted_sends.remove(&send) else {
+            return;
+        };
+        if gone {
+            let dir = self.paste_dir.clone();
+            self.rt.spawn_blocking(move || {
+                for path in paths {
+                    crate::clip::forget(&dir, &path);
+                }
+            });
+        }
+    }
+
+    /// "Copiar imagem" on a message's picture: decrypted (from the copy on
+    /// disk the chat showed it from, when there is one) and put on the
+    /// clipboard as a picture, for Ctrl+V anywhere.
+    pub fn copy_image(&mut self, a: Attachment) {
+        if a.kind != Kind::Image || !self.copying.insert(a.url.clone()) {
+            return;
+        }
+        let images = self.images.clone();
+        self.spawn(async move {
+            let result = match images.bytes(&a.url).await {
+                Ok(bytes) => tokio::task::spawn_blocking(move || crate::clip::put_image(&bytes))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r),
+                Err(e) => Err(e),
+            };
+            Msg::Copied { url: a.url, result }
+        });
     }
 
     pub fn send_message(&mut self) {
@@ -3954,6 +4190,7 @@ impl Core {
             created: chrono::Utc::now().timestamp_millis(),
             reply: replying.map(|r| ReplyRef {
                 author_id: r.author_id(),
+                voice: r.voice().map(|v| v.ms),
                 author: r.author,
                 content: r.content,
                 sticker: r.sticker,
@@ -4123,6 +4360,16 @@ impl Core {
                 direct: files.iter().any(|f| f.direct),
             });
         }
+        // Pasted pictures going to the server are deleted here once it has
+        // the message (`forget_pasted`).
+        let pasted: Vec<PathBuf> = files
+            .iter()
+            .filter(|f| !f.direct && crate::clip::is_pasted(&self.paste_dir, &f.path))
+            .map(|f| f.path.clone())
+            .collect();
+        if !pasted.is_empty() {
+            self.pasted_sends.insert(out.send, pasted);
+        }
         let Outgoing {
             send: id,
             cid,
@@ -4171,6 +4418,7 @@ impl Core {
                 if let Some(mut a) = f.uploaded.clone() {
                     a.name.clone_from(&f.name);
                     a.size = i64::try_from(f.size).unwrap_or(i64::MAX);
+                    a.voice.clone_from(&f.voice);
                     attachments.push((a, f.key.clone()));
                 }
             }
@@ -4293,6 +4541,9 @@ impl Core {
     // ------------------------------------------------------------ voice
 
     pub fn join_voice(&mut self, cid: i64) {
+        // The call takes the microphone: a voice message being recorded
+        // stops, and waits in its composer.
+        self.stop_memo();
         if let Some(me) = self.me.as_ref().map(|u| u.id) {
             self.voice.join(cid, me);
         }
@@ -4602,6 +4853,15 @@ pub fn mentions(content: &str, username: &str) -> bool {
     false
 }
 
+/// Puts `id` in the list, or takes it out if it was there.
+fn toggle(list: &mut Vec<i64>, id: i64) {
+    if let Some(i) = list.iter().position(|x| *x == id) {
+        list.remove(i);
+    } else {
+        list.push(id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4726,14 +4986,5 @@ mod tests {
         place(&mut list, sent(4, "a"));
         assert_eq!(ids(&list), [1, 2, 3, 4]);
         assert!(list.iter().all(|m| !m.pending));
-    }
-}
-
-/// Puts `id` in the list, or takes it out if it was there.
-fn toggle(list: &mut Vec<i64>, id: i64) {
-    if let Some(i) = list.iter().position(|x| *x == id) {
-        list.remove(i);
-    } else {
-        list.push(id);
     }
 }

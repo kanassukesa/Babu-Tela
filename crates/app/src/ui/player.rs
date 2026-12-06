@@ -137,7 +137,8 @@ pub fn video(ui: &mut Ui, core: &Core, a: &Attachment, acts: &mut Acts, max: Vec
     }
 }
 
-fn toggle(acts: &mut Acts, a: &Attachment) {
+/// Play or pause, for an attachment's player (opening it the first time).
+pub(super) fn toggle(acts: &mut Acts, a: &Attachment) {
     let (url, name, kind) = (a.url.clone(), a.name.clone(), a.kind);
     acts.later(move |c| {
         let playing = c.media.peek(&url).is_some_and(media::Player::playing);
@@ -227,7 +228,11 @@ fn bar(ui: &mut Ui, player: Option<&media::Player>, url: &str, acts: &mut Acts) 
     }
     ui.add_sized(
         vec2(label_w, 16.0),
-        egui::Label::new(egui::RichText::new(label).font(theme::tiny()).color(MUTED())),
+        egui::Label::new(
+            egui::RichText::new(label)
+                .font(theme::tiny())
+                .color(MUTED()),
+        ),
     );
 }
 

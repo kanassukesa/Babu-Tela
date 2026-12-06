@@ -349,7 +349,8 @@ fn thumb(
     );
     ui.painter()
         .rect_filled(tag, CornerRadius::same(4), Color32::from_black_alpha(0xb0));
-    ui.painter().galley(tag.min + vec2(4.0, 1.0), number, TEXT());
+    ui.painter()
+        .galley(tag.min + vec2(4.0, 1.0), number, TEXT());
     resp
 }
 

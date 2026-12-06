@@ -1426,6 +1426,69 @@ impl T {
             .ok("limpar override")?;
         step("permissões por canal escondem o canal");
 
+        // A nickname: mine, in this server only, changed once a minute
+        // (each change goes to everyone there).
+        let nick = format!("/servers/{sid}/nick");
+        self.put_json(&beto, &nick, json!({ "nick": "Betão" }))
+            .await?
+            .ok("apelido")?;
+        b.next("SERVER_UPDATE", |d| {
+            d["members"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|m| m["id"] == b_id && m["nick"] == "Betão"))
+        })
+        .await?;
+        // The same one again is no change, and counts as none.
+        self.put_json(&beto, &nick, json!({ "nick": "  Betão " }))
+            .await?
+            .ok("o mesmo apelido de novo")?;
+        same!(
+            self.put_json(&beto, &nick, json!({ "nick": "Beto B." }))
+                .await?
+                .status,
+            429,
+            "outro apelido antes de um minuto"
+        );
+        same!(
+            self.put_json(&beto, &nick, json!({ "nick": "x".repeat(65) }))
+                .await?
+                .status,
+            400,
+            "apelido longo demais"
+        );
+        same!(
+            self.put_json(&beto, "/servers/999999999/nick", json!({ "nick": "x" }))
+                .await?
+                .status,
+            404,
+            "apelido num servidor de que não é membro"
+        );
+        step("apelido: só o meu, só neste servidor, uma vez por minuto");
+
+        let server = format!("/servers/{sid}");
+        same!(
+            self.patch(&beto, &server, json!({ "color": "#1aa3ff" }))
+                .await?
+                .status,
+            403,
+            "cor do servidor sem permissão"
+        );
+        same!(
+            self.patch(&ana, &server, json!({ "color": "azul" }))
+                .await?
+                .status,
+            400,
+            "cor inválida"
+        );
+        self.patch(&ana, &server, json!({ "color": "#1AA3FF" }))
+            .await?
+            .ok("cor do servidor")?;
+        b.next("SERVER_UPDATE", |d| {
+            d["id"] == sid && d["color"] == "#1aa3ff"
+        })
+        .await?;
+        step("cor do servidor: só de quem gerencia, e só #rrggbb");
+
         let target = self
             .post(&ana, &messages, json!({ "e2e": envelope("denunciavel") }))
             .await?
@@ -1863,6 +1926,8 @@ impl T {
         self.private_servers().await?;
         step("servidor privado: o convite só pede, e quem pode expulsar aceita ou recusa");
 
+        self.task_boards().await?;
+
         let home = self
             .http
             .get(format!("{}/", self.base))
@@ -2122,6 +2187,715 @@ impl T {
         }
         Ok(())
     }
+
+    /// Boards of tasks (worker/src/tasks.rs), with people of their own:
+    /// the board's key goes from one reader to the next, each copy only to
+    /// whom it was sealed for; whoever may not send there only reads; the
+    /// columns and tasks are envelopes the server keeps as they came, in
+    /// an order of its own; and a new key takes the old one's place once.
+    async fn task_boards(&self) -> Result {
+        let step = |name: &str| println!("ok  {name}");
+        let joana = self.session("joana", "Joana").await?;
+        let kaio = self.session("kaio", "Kaio").await?;
+        let lia = self.session("lia", "Lia").await?;
+        let j = self.gateway(&joana).await?;
+        let k = self.gateway(&kaio).await?;
+        let l = self.gateway(&lia).await?;
+        let j_id = j.next("READY", |_| true).await?["user"]["id"]
+            .as_i64()
+            .ok_or("READY sem id")?;
+        let k_id = k.next("READY", |_| true).await?["user"]["id"]
+            .as_i64()
+            .ok_or("READY sem id")?;
+        let l_id = l.next("READY", |_| true).await?["user"]["id"]
+            .as_i64()
+            .ok_or("READY sem id")?;
+        let (j_key, k_key, l_key) = (j_id.to_string(), k_id.to_string(), l_id.to_string());
+        let pair = json!([j_id.min(k_id), j_id.max(k_id)]);
+
+        let sid = self
+            .post(&joana, "/servers", json!({ "name": "Quadro" }))
+            .await?
+            .id("criar o servidor")?;
+        let made = j.next("SERVER_UPDATE", |d| d["id"] == sid).await?;
+        let text = made["channels"]
+            .as_array()
+            .and_then(|list| list.iter().find(|c| c["type"] == "text"))
+            .and_then(|c| c["id"].as_i64())
+            .ok_or("sem canal de texto")?;
+        let everyone = made["roles"]
+            .as_array()
+            .and_then(|roles| roles.iter().find(|r| truthy(&r["is_everyone"])))
+            .and_then(|r| r["id"].as_i64())
+            .ok_or("sem o cargo @everyone")?;
+        let code = self
+            .post(&joana, &format!("/servers/{sid}/invites"), Value::Null)
+            .await?
+            .ok("convite")?["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let join = format!("/invites/{}/join", escape(&code));
+        for who in [&kaio, &lia] {
+            self.post(who, &join, Value::Null).await?.ok("entrar")?;
+        }
+
+        // A board is a channel of its own kind, its name as it was written.
+        let tc = self
+            .post(
+                &joana,
+                &format!("/servers/{sid}/channels"),
+                json!({ "type": "tasks", "name": "Plano do Mês" }),
+            )
+            .await?
+            .id("criar o quadro")?;
+        let seen = l
+            .next("SERVER_UPDATE", |d| {
+                d["channels"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|c| c["id"] == tc))
+            })
+            .await?;
+        let made = seen["channels"]
+            .as_array()
+            .and_then(|list| list.iter().find(|c| c["id"] == tc))
+            .cloned()
+            .unwrap_or_default();
+        same!(
+            [&made["type"], &made["name"], &made["category"]],
+            json!(["tasks", "Plano do Mês", "Canais de tarefas"]),
+            "o quadro na lista de canais"
+        );
+        let board = format!("/channels/{tc}/tasks");
+        same!(
+            self.post(
+                &kaio,
+                &format!("/channels/{tc}/messages"),
+                json!({ "e2e": envelope("quadro") })
+            )
+            .await?
+            .status,
+            400,
+            "mensagem num quadro (app antigo)"
+        );
+        same!(
+            self.put_json(
+                &joana,
+                &format!("/channels/{tc}/ttl"),
+                json!({ "ttl": 86_400 })
+            )
+            .await?
+            .status,
+            400,
+            "tarefas que somem"
+        );
+        same!(
+            self.get(&joana, &format!("/channels/{text}/tasks"))
+                .await?
+                .status,
+            400,
+            "quadro num canal de texto"
+        );
+
+        // Lia only reads: there, @everyone may not send, and Editores may.
+        let rid = self
+            .post(
+                &joana,
+                &format!("/servers/{sid}/roles"),
+                json!({ "name": "Editores", "perms": 1 | 2 }),
+            )
+            .await?
+            .id("cargo")?;
+        self.put(
+            &joana,
+            &format!("/servers/{sid}/members/{k_id}/roles/{rid}"),
+        )
+        .await?
+        .ok("dar o cargo")?;
+        for (role, allow, deny) in [(everyone, 0, 2), (rid, 2, 0)] {
+            self.put_json(
+                &joana,
+                &format!("/channels/{tc}/overrides/{role}"),
+                json!({ "allow": allow, "deny": deny }),
+            )
+            .await?
+            .ok("permissões do quadro")?;
+        }
+        let empty = self.get(&lia, &board).await?;
+        let empty = empty.ok("quadro vazio")?;
+        same!(
+            [
+                &empty["kid"],
+                &empty["items"],
+                &empty["holders"],
+                &empty["edit"]
+            ],
+            json!([null, [], [], false]),
+            "quadro sem chave, para quem só lê"
+        );
+        let mut readers: Vec<i64> = empty["readers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .collect();
+        readers.sort_unstable();
+        let mut all = vec![j_id, k_id, l_id];
+        all.sort_unstable();
+        same!(readers, all, "quem lê o quadro");
+        same!(
+            self.get(&kaio, &board).await?.ok("quadro do kaio")?["edit"],
+            true,
+            "quem edita"
+        );
+        let item = |id: &str| format!("/channels/{tc}/tasks/items/{id}");
+        let sealed = |kid: &str, tag: &str| {
+            use sha2::{Digest, Sha256};
+            let h = hex::encode(Sha256::digest(tag.as_bytes()));
+            json!({ "v": 1, "k": kid, "n": &h[..22], "c": h })
+        };
+        let b1 = id22("coluna-1");
+        same!(
+            self.put_json(
+                &kaio,
+                &item(&b1),
+                json!({ "kind": "bucket", "base": 0, "e2e": sealed(&id22("k"), "b1") })
+            )
+            .await?
+            .ok("coluna antes da chave")?["rekey"],
+            true,
+            "coluna antes da chave"
+        );
+
+        // The first key: from someone who may edit, with a copy for
+        // themselves, in place of none.
+        let keys = format!("/channels/{tc}/tasks/keys");
+        let k1 = id22("chave-1");
+        same!(
+            self.post(
+                &lia,
+                &keys,
+                json!({ "kid": k1, "prev": "", "keys": { &l_key: "LLLL" } })
+            )
+            .await?
+            .status,
+            403,
+            "chave nova de quem só lê"
+        );
+        same!(
+            self.post(
+                &kaio,
+                &keys,
+                json!({ "kid": k1, "prev": "", "keys": { &j_key: "JJJJ" } })
+            )
+            .await?
+            .status,
+            400,
+            "chave nova sem a cópia de quem a fez"
+        );
+        same!(
+            self.post(
+                &kaio,
+                &keys,
+                json!({ "kid": k1, "prev": id22("outra"), "keys": { &k_key: "KKKK" } })
+            )
+            .await?
+            .ok("chave fora de vez")?["stale"],
+            true,
+            "chave nova no lugar de uma que não está em uso"
+        );
+        self.post(
+            &kaio,
+            &keys,
+            json!({ "kid": k1, "prev": "", "keys": { &k_key: "KKKK", &j_key: "JJJJ", "999999": "ZZZZ" } }),
+        )
+        .await?
+        .ok("primeira chave")?;
+        same!(
+            j.next("TASKS_KEYS", |d| d["channelId"] == tc).await?["kid"],
+            k1.as_str(),
+            "aviso da chave nova"
+        );
+        let mine = self.get(&joana, &board).await?;
+        let mine = mine.ok("quadro da joana")?;
+        same!(mine["kid"], k1.as_str(), "chave em uso");
+        same!(
+            mine["keys"],
+            json!([{ "kid": k1, "from": k_id, "key": "JJJJ" }]),
+            "só a cópia selada para ela"
+        );
+        same!(mine["holders"], pair, "quem tem a chave");
+
+        // Lia has none: she asks, and those who have it and are online hear
+        // of it; only they pass it on.
+        self.get(&lia, &board).await?.ok("quadro da lia")?;
+        for gw in [&j, &k] {
+            gw.next("TASKS_KEY_WANTED", |d| d["channelId"] == tc)
+                .await?;
+        }
+        same!(
+            self.post(
+                &lia,
+                &keys,
+                json!({ "kid": k1, "keys": { &l_key: "LLLL" } })
+            )
+            .await?
+            .status,
+            403,
+            "passar adiante a chave que não tem"
+        );
+        self.post(
+            &joana,
+            &keys,
+            json!({ "kid": k1, "keys": { &l_key: "LLLL" } }),
+        )
+        .await?
+        .ok("passar a chave adiante")?;
+        l.next("TASKS_KEYS", |d| d["channelId"] == tc).await?;
+        same!(
+            self.get(&lia, &board).await?.ok("quadro da lia")?["keys"],
+            json!([{ "kid": k1, "from": j_id, "key": "LLLL" }]),
+            "a cópia da lia"
+        );
+        // A copy that does not open on her PC goes, and she asks again; an
+        // app with the key that connects later hears of it then.
+        self.get(&lia, &format!("{board}?lost=1&items=0"))
+            .await?
+            .ok("cópia que não abre")?;
+        let k_again = self.gateway(&kaio).await?;
+        k_again.next("READY", |_| true).await?;
+        k_again
+            .next("TASKS_KEY_WANTED", |d| d["channelId"] == tc)
+            .await?;
+        k_again.close().await;
+        self.post(
+            &kaio,
+            &keys,
+            json!({ "kid": k1, "keys": { &l_key: "LLL2" } }),
+        )
+        .await?
+        .ok("passar a chave de novo")?;
+        same!(
+            self.get(&lia, &format!("{board}?items=0"))
+                .await?
+                .ok("quadro da lia")?["keys"][0]["key"],
+            "LLL2",
+            "a cópia nova da lia"
+        );
+        step("quadro de tarefas: a chave passa de quem tem para quem lê");
+
+        // Columns and tasks: envelopes kept as they came, from who may edit.
+        same!(
+            self.put_json(
+                &lia,
+                &item(&b1),
+                json!({ "kind": "bucket", "base": 0, "e2e": sealed(&k1, "b1") })
+            )
+            .await?
+            .status,
+            403,
+            "coluna de quem só lê"
+        );
+        let col = self
+            .put_json(
+                &kaio,
+                &item(&b1),
+                json!({ "kind": "bucket", "base": 0, "e2e": sealed(&k1, "b1") }),
+            )
+            .await?;
+        let col = &col.ok("coluna")?["item"];
+        same!(
+            [&col["kind"], &col["rev"], &col["parent"], &col["e2e"]],
+            json!(["bucket", 1, "", sealed(&k1, "b1")]),
+            "coluna nova, o envelope igual"
+        );
+        same!(
+            l.next("TASKS_ITEMS", |d| d["channelId"] == tc).await?["items"][0]["id"],
+            b1.as_str(),
+            "a coluna para quem lê"
+        );
+        let (t1, t2) = (id22("tarefa-1"), id22("tarefa-2"));
+        same!(
+            self.put_json(&kaio, &item(&t1), json!({ "kind": "task", "parent": id22("nenhuma"), "base": 0, "e2e": sealed(&k1, "t1") }))
+                .await?
+                .status,
+            400,
+            "tarefa fora de coluna"
+        );
+        self.put_json(
+            &kaio,
+            &item(&t1),
+            json!({ "kind": "task", "parent": b1, "base": 0, "e2e": sealed(&k1, "t1") }),
+        )
+        .await?
+        .ok("tarefa")?;
+        let second = self
+            .put_json(
+                &joana,
+                &item(&t2),
+                json!({ "kind": "task", "parent": b1, "base": 0, "e2e": sealed(&k1, "t2") }),
+            )
+            .await?;
+        check!(
+            second.ok("segunda tarefa")?["item"]["position"].as_f64() == Some(-1.0),
+            "a tarefa nova vai para o alto: {}",
+            second.body
+        );
+        let v2 = self
+            .put_json(
+                &kaio,
+                &item(&t1),
+                json!({ "base": 1, "e2e": sealed(&k1, "t1-v2") }),
+            )
+            .await?;
+        let v2 = &v2.ok("editar")?["item"];
+        same!(
+            [&v2["rev"], &v2["updated_by"]],
+            json!([2, k_id]),
+            "versão nova"
+        );
+        let late = self
+            .put_json(
+                &joana,
+                &item(&t1),
+                json!({ "base": 1, "e2e": sealed(&k1, "t1-j") }),
+            )
+            .await?;
+        let late = &late.ok("edição atrasada")?["conflict"];
+        same!(
+            [&late["rev"], &late["e2e"]],
+            json!([2, sealed(&k1, "t1-v2")]),
+            "a edição atrasada recebe a tarefa como está agora"
+        );
+        same!(
+            self.put_json(
+                &kaio,
+                &item(&t1),
+                json!({ "base": 2, "e2e": sealed(&id22("velha"), "t1") })
+            )
+            .await?
+            .ok("outra chave")?["rekey"],
+            true,
+            "envelope com outra chave"
+        );
+        same!(
+            self.put_json(
+                &kaio,
+                &item(&t1),
+                json!({ "base": 2, "e2e": { "v": 1, "k": k1, "n": "curto", "c": "x" } })
+            )
+            .await?
+            .status,
+            400,
+            "envelope malformado"
+        );
+        // The largest envelope goes, whole; one past it does not.
+        let sized = |n: usize| json!({ "v": 1, "k": k1, "n": id22("grande"), "c": "a".repeat(n) });
+        same!(
+            self.put_json(
+                &kaio,
+                &item(&t1),
+                json!({ "base": 2, "e2e": sized(131_072) })
+            )
+            .await?
+            .ok("envelope do maior tamanho")?["item"]["rev"],
+            3,
+            "envelope do maior tamanho"
+        );
+        same!(
+            self.put_json(
+                &kaio,
+                &item(&t1),
+                json!({ "base": 3, "e2e": sized(131_073) })
+            )
+            .await?
+            .status,
+            400,
+            "envelope grande demais"
+        );
+        same!(
+            self.put_json(
+                &kaio,
+                &item("board"),
+                json!({ "kind": "board", "base": 0, "e2e": sealed(&k1, "board") })
+            )
+            .await?
+            .ok("configurações")?["item"]["kind"],
+            "board",
+            "as configurações do quadro"
+        );
+        same!(
+            self.put_json(
+                &kaio,
+                &item(&id22("cfg")),
+                json!({ "kind": "board", "base": 0, "e2e": sealed(&k1, "x") })
+            )
+            .await?
+            .status,
+            400,
+            "configurações com outro id"
+        );
+        same!(
+            self.delete(&kaio, &item("board"), Value::Null)
+                .await?
+                .status,
+            400,
+            "apagar as configurações"
+        );
+        step("quadro de tarefas: colunas e tarefas cifradas, uma versão de cada vez");
+
+        // The order is the server's: tasks go between others or to another
+        // column, columns between columns.
+        let b2 = id22("coluna-2");
+        self.put_json(
+            &kaio,
+            &item(&b2),
+            json!({ "kind": "bucket", "base": 0, "e2e": sealed(&k1, "b2") }),
+        )
+        .await?
+        .ok("segunda coluna")?;
+        let place = |id: &str| format!("/channels/{tc}/tasks/items/{id}/place");
+        let placed = |r: &Reply| -> Option<(String, String, f64)> {
+            let m = r.body["moved"].as_array()?.last()?;
+            Some((
+                m["id"].as_str()?.to_owned(),
+                m["parent"].as_str()?.to_owned(),
+                m["position"].as_f64()?,
+            ))
+        };
+        let moved = self
+            .put_json(&kaio, &place(&t1), json!({ "parent": b2, "before": "" }))
+            .await?;
+        same!(
+            placed(&moved),
+            Some((t1.clone(), b2.clone(), 0.0)),
+            "tarefa em outra coluna"
+        );
+        l.next("TASKS_PLACE", |d| d["channelId"] == tc).await?;
+        let before = self
+            .put_json(&kaio, &place(&t2), json!({ "parent": b2, "before": t1 }))
+            .await?;
+        same!(
+            placed(&before),
+            Some((t2.clone(), b2.clone(), -1.0)),
+            "tarefa antes de outra"
+        );
+        let cols = self
+            .put_json(&joana, &place(&b2), json!({ "before": b1 }))
+            .await?;
+        same!(
+            placed(&cols),
+            Some((b2.clone(), String::new(), -1.0)),
+            "coluna antes de outra"
+        );
+        same!(
+            self.put_json(&kaio, &place(&t1), json!({ "parent": id22("nenhuma") }))
+                .await?
+                .status,
+            400,
+            "tarefa para uma coluna que não existe"
+        );
+        same!(
+            self.put_json(&kaio, &place("board"), json!({}))
+                .await?
+                .status,
+            400,
+            "as configurações não mudam de lugar"
+        );
+        same!(
+            self.put_json(&lia, &place(&t1), json!({ "parent": b1 }))
+                .await?
+                .status,
+            403,
+            "mover sem poder editar"
+        );
+        let gone = self.delete(&joana, &item(&b2), Value::Null).await?;
+        let mut gone: Vec<String> = gone.ok("apagar a coluna")?["ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        gone.sort();
+        let mut want = vec![b2.clone(), t1.clone(), t2.clone()];
+        want.sort();
+        same!(gone, want, "a coluna vai com as suas tarefas");
+        l.next("TASKS_DELETE", |d| d["channelId"] == tc).await?;
+        let left = self.get(&kaio, &board).await?;
+        let mut left: Vec<String> = left.ok("o que ficou")?["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v["id"].as_str().map(str::to_owned))
+            .collect();
+        left.sort();
+        let mut want = vec![b1.clone(), "board".to_owned()];
+        want.sort();
+        same!(left, want, "o que ficou no quadro");
+        same!(
+            self.delete(&joana, &item(&b2), Value::Null)
+                .await?
+                .ok("apagar de novo")?["ids"],
+            json!([]),
+            "apagar o que já foi"
+        );
+        step("quadro de tarefas: a ordem, as colunas e o que se apaga");
+
+        // A new key for those who read it now: once, in place of the one
+        // in use; then everything again, with it, and the old one goes.
+        let k2 = id22("chave-2");
+        let rotate =
+            json!({ "kid": k2, "prev": k1, "keys": { &j_key: "J2", &k_key: "K2", &l_key: "L2" } });
+        self.post(&joana, &keys, rotate).await?.ok("chave nova")?;
+        l.next("TASKS_KEYS", |d| {
+            d["channelId"] == tc && d["kid"] == k2.as_str()
+        })
+        .await?;
+        same!(
+            self.post(
+                &kaio,
+                &keys,
+                json!({ "kid": id22("chave-3"), "prev": k1, "keys": { &k_key: "K3" } })
+            )
+            .await?
+            .ok("chave atrasada")?["stale"],
+            true,
+            "a segunda chave nova chega tarde"
+        );
+        same!(
+            self.post(
+                &kaio,
+                &keys,
+                json!({ "kid": k1, "prev": k2, "keys": { &k_key: "K1" } })
+            )
+            .await?
+            .status,
+            409,
+            "uma chave já usada"
+        );
+        same!(
+            self.put_json(
+                &kaio,
+                &item(&b1),
+                json!({ "base": 1, "e2e": sealed(&k1, "b1-v2") })
+            )
+            .await?
+            .ok("com a chave velha")?["rekey"],
+            true,
+            "editar com a chave velha"
+        );
+        let reseal = format!("/channels/{tc}/tasks/reseal");
+        same!(
+            self.put_json(&kaio, &reseal, json!({ "kid": k1, "items": [] }))
+                .await?
+                .ok("selar com a velha")?["rekey"],
+            true,
+            "selar de novo com a chave velha"
+        );
+        let again = self
+            .put_json(
+                &kaio,
+                &reseal,
+                json!({ "kid": k2, "items": [
+                    { "id": b1, "base": 1, "e2e": sealed(&k2, "b1") },
+                    { "id": "board", "base": 7, "e2e": sealed(&k2, "board") },
+                ] }),
+            )
+            .await?;
+        let again = &again.ok("selar de novo")?["items"];
+        same!(
+            again.as_array().map_or(0, Vec::len),
+            1,
+            "só o que não mudou no meio"
+        );
+        same!(
+            [&again[0]["id"], &again[0]["rev"]],
+            json!([b1, 2]),
+            "a coluna selada de novo"
+        );
+        let kids = |v: &Value| -> Vec<String> {
+            let mut out: Vec<String> = v["keys"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["kid"].as_str().map(str::to_owned))
+                .collect();
+            out.sort();
+            out
+        };
+        let mut both = vec![k1.clone(), k2.clone()];
+        both.sort();
+        same!(
+            kids(
+                self.get(&kaio, &format!("{board}?items=0"))
+                    .await?
+                    .ok("chaves")?
+            ),
+            both,
+            "a chave velha fica enquanto algo a usa"
+        );
+        self.put_json(
+            &kaio,
+            &reseal,
+            json!({ "kid": k2, "items": [{ "id": "board", "base": 1, "e2e": sealed(&k2, "board") }] }),
+        )
+        .await?
+        .ok("selar o resto")?;
+        let now = self.get(&kaio, &format!("{board}?items=0")).await?;
+        let now = now.ok("chaves depois")?;
+        same!(
+            kids(now),
+            vec![k2.clone()],
+            "a chave velha vai quando nada a usa"
+        );
+        same!(
+            now["items"],
+            json!([]),
+            "sem as tarefas, quando não pedidas"
+        );
+        step("quadro de tarefas: chave nova uma vez só, e tudo selado de novo com ela");
+
+        // Someone who had the key goes: the board asks for a new one.
+        self.delete(&lia, "/me", Value::Null)
+            .await?
+            .ok("excluir a conta")?;
+        let after = self.get(&joana, &format!("{board}?items=0")).await?;
+        let after = after.ok("quadro depois")?;
+        same!(
+            [&after["rekey"], &after["holders"]],
+            json!([true, pair]),
+            "chave nova depois que alguém com ela saiu"
+        );
+        self.post(
+            &joana,
+            &keys,
+            json!({ "kid": id22("chave-4"), "prev": k2, "keys": { &j_key: "J4", &k_key: "K4" } }),
+        )
+        .await?
+        .ok("chave depois da saída")?;
+        same!(
+            self.get(&joana, &format!("{board}?items=0"))
+                .await?
+                .ok("quadro com a chave nova")?["rekey"],
+            false,
+            "a chave nova basta"
+        );
+        self.delete(&joana, &format!("/channels/{tc}"), Value::Null)
+            .await?
+            .ok("apagar o quadro")?;
+        same!(self.get(&kaio, &board).await?.status, 404, "quadro apagado");
+        for gw in [j, k, l] {
+            gw.close().await;
+        }
+        Ok(())
+    }
+}
+
+/// A 16-byte id in base64 (22 characters), made from `tag`, as the apps
+/// make random ones for keys and items.
+fn id22(tag: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(tag.as_bytes()))[..22].to_owned()
 }
 
 /// An envelope of the shape the apps send (crates/app/src/e2e/msg.rs),

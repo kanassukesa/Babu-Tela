@@ -18,7 +18,7 @@ use crate::util::{ApiError, ApiResult, INTERNAL, fail};
 
 /// Bumped whenever SCHEMA or the migrations below change, so a warm object
 /// only runs one query instead of the whole script.
-const SCHEMA_VERSION: &str = "15";
+const SCHEMA_VERSION: &str = "16";
 
 /// Columns that came after their table, added to it where missing (a table
 /// made by an older version), as `migrate` does: table, column, its type.
@@ -77,6 +77,13 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
 // `e2e_prekeys` (12): each account's X-Wing key of the day, for the
 // conversations whose messages disappear, whose secret the apps delete a
 // few days later (forward secrecy).
+//
+// Channels of tasks (16; tasks.rs): `task_boards` holds the id of each
+// board's key in use, how much it holds encrypted, and whether it needs a
+// new key (someone who had it is gone); `task_keys` that key sealed by
+// someone for each reader; `task_wants` the readers waiting for a copy;
+// `task_items` the columns, tasks and settings, each an envelope only the
+// readers open, with its place, its version and who changed it when.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL,
@@ -168,6 +175,24 @@ CREATE INDEX IF NOT EXISTS e2e_log_user ON e2e_log(user_id, seq);
 CREATE TABLE IF NOT EXISTS e2e_prekeys(
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, day INTEGER NOT NULL,
   prekey TEXT NOT NULL, PRIMARY KEY(user_id, day));
+CREATE TABLE IF NOT EXISTS task_boards(
+  channel_id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
+  kid TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0, rekey INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL, created_by INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS task_keys(
+  channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+  kid TEXT NOT NULL, user_id INTEGER NOT NULL, sender_id INTEGER NOT NULL,
+  sealed TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(channel_id, kid, user_id));
+CREATE INDEX IF NOT EXISTS task_keys_user ON task_keys(user_id);
+CREATE TABLE IF NOT EXISTS task_wants(
+  channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(channel_id, user_id));
+CREATE TABLE IF NOT EXISTS task_items(
+  channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+  id TEXT NOT NULL, kind TEXT NOT NULL, parent TEXT NOT NULL DEFAULT '',
+  position REAL NOT NULL, rev INTEGER NOT NULL, kid TEXT NOT NULL, sealed TEXT NOT NULL,
+  created INTEGER NOT NULL, created_by INTEGER NOT NULL,
+  updated INTEGER NOT NULL, updated_by INTEGER NOT NULL, PRIMARY KEY(channel_id, id));
 ";
 
 /// One result row keyed by column name, the shape the JSON API sends.

@@ -192,6 +192,9 @@ pub struct Player {
     shared: Arc<Shared>,
     cmds: Sender<Cmd>,
     texture: Option<egui::TextureHandle>,
+    /// The newest picture, not in the texture yet: while the window is
+    /// minimized (see `tick`).
+    unseen: Option<Arc<egui::ColorImage>>,
     muted: bool,
     /// When it was last played (a count, not a time): the oldest closes
     /// first.
@@ -282,29 +285,44 @@ impl Player {
     /// Every frame: shows the picture whose time has come and notices the
     /// end.
     fn tick(&mut self, ctx: &egui::Context) {
-        if !self.playing() {
-            return;
-        }
+        let playing = self.playing();
         let now = self.shared.now();
-        let mut newest = None;
-        {
-            let mut frames = Shared::lock(&self.shared.frames);
-            while frames.front().is_some_and(|f| f.pts <= now) {
-                newest = frames.pop_front();
+        if playing {
+            let mut newest = None;
+            {
+                let mut frames = Shared::lock(&self.shared.frames);
+                while frames.front().is_some_and(|f| f.pts <= now) {
+                    newest = frames.pop_front();
+                }
+            }
+            if let Some(f) = newest {
+                // A place for the next picture: the decoder makes it.
+                self.shared.wake.ring();
+                self.unseen = Some(f.image);
             }
         }
-        if let Some(f) = newest {
-            // A place for the next picture: the decoder makes it.
-            self.shared.wake.ring();
+        // Minimized, the window is not painted, and egui keeps every change
+        // to a texture until a frame is: a picture handed over on each pass
+        // piled up there, each one a picture the decoder could not write
+        // over again. Measured with a 720p video playing 10 s while
+        // minimized: 320 MB more, all of it uploaded at once as the window
+        // came back (56 to 82 ms of the processor; 4 to 11 ms now). The
+        // newest waits here instead, for the next frame that is painted.
+        if ctx.input(|i| i.viewport().visible()) != Some(false)
+            && let Some(image) = self.unseen.take()
+        {
             let uploading = std::time::Instant::now();
             crate::probe::count("midia.quadros", 1);
             let options = egui::TextureOptions::LINEAR;
             match &mut self.texture {
-                Some(t) if t.size() == f.image.size => t.set_partial([0, 0], f.image, options),
-                Some(t) => t.set(f.image, options),
-                None => self.texture = Some(ctx.load_texture("midia", f.image, options)),
+                Some(t) if t.size() == image.size => t.set_partial([0, 0], image, options),
+                Some(t) => t.set(image, options),
+                None => self.texture = Some(ctx.load_texture("midia", image, options)),
             }
             crate::probe::since("midia.textura", uploading);
+        }
+        if !playing {
+            return;
         }
         // The next picture's time, for the repaint below.
         let next = Shared::lock(&self.shared.frames).front().map(|f| f.pts);
@@ -394,6 +412,34 @@ impl Media {
     /// Starts playing `url` (opening it first, if needed), and pauses any
     /// other player: one thing plays at a time.
     pub fn play(&mut self, url: &str, name: &str, kind: Kind) {
+        // In the app's test mode an address may also be a file of this PC
+        // (`file:///C:/...`), which is how a test plays media without
+        // uploading it; anywhere else only the server's own addresses are
+        // read.
+        let source = match url.strip_prefix("file:///") {
+            Some(path) if crate::smoke::active() => Source::Local(PathBuf::from(path)),
+            Some(_) => Source::Refused,
+            None => Source::Remote(self.api.absolute(url)),
+        };
+        self.start(url, name, kind, source);
+    }
+
+    /// Plays a sound file the app made on this PC (a voice message heard
+    /// before it goes), as the player named `key`.
+    pub fn play_file(&mut self, key: &str, path: &std::path::Path) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.start(key, &name, Kind::Audio, Source::Local(path.to_path_buf()));
+    }
+
+    /// Closes the player named `key` (its file is let go), if it is open.
+    pub fn close(&mut self, key: &str) {
+        self.players.remove(key);
+    }
+
+    fn start(&mut self, url: &str, name: &str, kind: Kind, source: Source) {
         self.uses += 1;
         for (u, p) in self.players.iter_mut() {
             if u != url {
@@ -422,7 +468,7 @@ impl Media {
                 None => break,
             };
         }
-        let mut player = self.open(url, name, kind);
+        let mut player = self.open(source, name, kind);
         player.used = self.uses;
         self.players.insert(url.to_owned(), player);
     }
@@ -441,7 +487,7 @@ impl Media {
         }
     }
 
-    fn open(&self, url: &str, name: &str, kind: Kind) -> Player {
+    fn open(&self, source: Source, name: &str, kind: Kind) -> Player {
         let shared = Shared::new(self.ctx.clone());
         let (cmds, rx) = channel();
         let ext = name
@@ -449,15 +495,6 @@ impl Media {
             .map(|(_, e)| e.to_ascii_lowercase())
             .filter(|e| e.len() <= 5 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
             .unwrap_or_default();
-        // In the app's test mode an address may also be a file of this PC
-        // (`file:///C:/...`), which is how a test plays media without
-        // uploading it; anywhere else only the server's own addresses are
-        // read.
-        let source = match url.strip_prefix("file:///") {
-            Some(path) if crate::smoke::active() => Source::Local(PathBuf::from(path)),
-            Some(_) => Source::Refused,
-            None => Source::Remote(self.api.absolute(url)),
-        };
         let job = Job {
             kind,
             ext: ext.clone(),
@@ -478,6 +515,7 @@ impl Media {
             shared,
             cmds,
             texture: None,
+            unseen: None,
             muted: false,
             used: 0,
         }
@@ -486,7 +524,8 @@ impl Media {
 
 /// Where a player reads its file from.
 enum Source {
-    /// A file of this PC (the test mode's `file:///` addresses).
+    /// A file of this PC: the test mode's `file:///` addresses, and the
+    /// app's own (`play_file`).
     Local(PathBuf),
     /// The server's copy, read in pieces as it plays.
     Remote(String),

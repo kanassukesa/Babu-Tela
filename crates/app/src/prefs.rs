@@ -202,7 +202,9 @@ mod tests {
             muted_servers: vec![2],
             muted_channels: vec![5, 9],
             hide_muted: vec![2],
-            server_notify: [("2".to_owned(), NotifyLevel::Nothing)].into_iter().collect(),
+            server_notify: [("2".to_owned(), NotifyLevel::Nothing)]
+                .into_iter()
+                .collect(),
         };
         p.save(&path);
 

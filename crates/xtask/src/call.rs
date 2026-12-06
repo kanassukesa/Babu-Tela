@@ -432,7 +432,8 @@ pub fn run(args: &[String]) -> Result {
     Ok(())
 }
 
-fn wall_ms() -> f64 {
+/// Milliseconds since 1970, as the apps' `until:` steps take them.
+pub(crate) fn wall_ms() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
@@ -468,12 +469,17 @@ fn annotate_steps(
                 (None, Some(file)) => format!("apresentar:{}|slide:2", file.display()),
                 (None, None) => String::new(),
             };
-            // Her own screen enlarged too, so her picture at the end shows
-            // the toolbar. Beto clears his strokes before she stops him.
-            // `desenhar:on` turns on the bar over her own share (the
-            // "Desenhar" button, next to "Compartilhar tela"), which the
-            // check at the halfway mark expects.
-            let look = if share.is_some() { "|zoom:ana" } else { "" };
+            // Her own screen watched and enlarged too, so her picture at
+            // the end shows the toolbar (her tile only shows her screen
+            // once she asks for it). Beto clears his strokes before she
+            // stops him. `desenhar:on` turns on the bar over her own share
+            // (the "Desenhar" button, next to "Compartilhar tela"), which
+            // the check at the halfway mark expects.
+            let look = if share.is_some() {
+                "|assistir:ana|zoom:ana"
+            } else {
+                ""
+            };
             notes(
                 &format!(
                     "go:first-server|join|{open}{look}|{}|desenhar:on|anotar:ana|ferramenta:arrow|traco:0.6,0.6;0.9,0.9",
@@ -855,7 +861,41 @@ pub(crate) fn launch(
     measuring: bool,
     sound_from: Option<u32>,
 ) -> Result<Child> {
+    launch_with(
+        exe,
+        dir,
+        who,
+        header,
+        token,
+        steps,
+        tcp_only,
+        voice,
+        seconds,
+        measuring,
+        sound_from,
+        &[],
+    )
+}
+
+/// `launch`, with more of the app's environment (`env`: the test network
+/// of direto.rs, say).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_with(
+    exe: &PathBuf,
+    dir: &std::path::Path,
+    who: &str,
+    header: &str,
+    token: &str,
+    steps: &str,
+    tcp_only: bool,
+    voice: &str,
+    seconds: u64,
+    measuring: bool,
+    sound_from: Option<u32>,
+    env: &[(&str, String)],
+) -> Result<Child> {
     let mut cmd = Command::new(exe);
+    cmd.envs(env.iter().map(|(k, v)| (*k, v.as_str())));
     if let Some(pid) = sound_from {
         // The app's voice/loopback.rs: take this process's sound.
         cmd.env("BABUTELA_TESTE_SOM_DE", pid.to_string());

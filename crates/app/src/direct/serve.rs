@@ -7,6 +7,10 @@
 //! since it was sent stops (wire::Stop::Changed) without a whole piece of it
 //! going out. The channel's send waits once 8 MiB are on their way and not
 //! yet received (link.rs), which paces everything to the connection.
+//! Through the relay too: Cloudflare's TURN lets a few seconds at 34 MB/s
+//! through, then drops what passes its limit, and BBR settles under it, at
+//! 17 to 19 MB/s (build/medidas/rele-sem-teto.md). The 5.5 MB/s cap it had
+//! before BBRv3 made it three times slower.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -21,16 +25,27 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::RTCPeerConnectionState;
 
-use super::fetch::SETUP;
+use super::fetch::{SETUP, STALL};
 use super::hash::{self, Hash};
 use super::link::{Link, LinkEv};
+use super::meter::{Gauge, Meter, Readings};
 use super::wire::{self, Said, Stop};
 use super::{Direct, Halt};
 use crate::voice::relay::Relay;
 
 /// Once everything is out, how long the other side has to say it has it
-/// (by closing): what is still on its way must not be cut off.
+/// (by closing): what is still on its way must not be cut off. The clock
+/// starts once the connection holds nothing of mine unacknowledged; until
+/// then the wait lasts as long as that keeps going down (`linger`). Handed
+/// over is not delivered: up to SEND_BUFFER (8 MiB, direct/link.rs) can
+/// still wait in the connection, which a 1 Mbit/s upload takes 67 s to
+/// send. Measured from the last block handed over, 30 s closed a 12 MiB
+/// send at 1 Mbit/s with 4.7 MiB still queued, and the attempt after it,
+/// 8 MiB to go, could not get one whole 4 MiB piece there in 30 s either.
 const LINGER: Duration = Duration::from_secs(30);
+
+/// How often the final wait looks at what is still unacknowledged.
+const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
 /// After saying why it stops, how long the other side has to hear it.
 const LINGER_STOP: Duration = Duration::from_secs(5);
@@ -61,6 +76,8 @@ pub(super) struct Job {
     /// Everyone's turns, and this person's.
     pub sends: Arc<Semaphore>,
     pub turn: Arc<Semaphore>,
+    /// How the connection goes, for the report (meter.rs).
+    pub readings: Readings,
 }
 
 fn refuse(d: &Direct, job: &Job, why: Stop) {
@@ -126,7 +143,9 @@ async fn say(channel: &Arc<dyn DataChannel>, v: &Value) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Sends, unless the send is stopped meanwhile.
+/// Sends, unless the send is stopped meanwhile. A send held STALL (the
+/// connection's buffer full and nothing of it acknowledged) is a connection
+/// gone, whatever ICE says: the turn goes to whoever is next.
 async fn put(
     channel: &Arc<dyn DataChannel>,
     halt: &mut watch::Receiver<Halt>,
@@ -135,6 +154,7 @@ async fn put(
     tokio::select! {
         r = channel.send(msg) => r.map_err(|e| Ended::Fell(e.to_string())),
         _ = halt.changed() => Err(Ended::Halted),
+        () = tokio::time::sleep(STALL) => Err(Ended::Fell("nada andou em 60 s".into())),
     }
 }
 
@@ -153,39 +173,106 @@ async fn send(
     list: Arc<Vec<Hash>>,
 ) -> Result<(), String> {
     let channel = link.channel.clone();
-    let ended = transfer(d, job, link, &channel, list).await;
-    let why = match ended {
+    let meter = Meter::start(
+        "envio",
+        job.readings.clone(),
+        link.peer(),
+        job.sent.clone(),
+        Some(d.measurements()),
+    );
+    let ended = transfer(d, job, link, &channel, list, &meter.gauge).await;
+    let name = job
+        .path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let what = format!("{name} para {}", job.from);
+    let ended = match ended {
         Ok(()) => {
-            linger(job, link, &channel, LINGER).await;
-            return Ok(());
+            // Measured until it is all there, not only handed over.
+            let heard = linger(job, link, &channel, LINGER, true).await;
+            meter.finish(what).await;
+            // They stopped before it all got there (paused, say), or the
+            // rest stopped getting there: not a whole send. A close counts
+            // as one, as an older app closes once it has it all, saying
+            // nothing.
+            match heard {
+                Heard::Bye => return Err("pararam de baixar antes do fim".into()),
+                Heard::Stalled => return Err("o fim não chegou em 60 s".into()),
+                Heard::Got | Heard::Closed => return Ok(()),
+            }
         }
-        Err(Ended::Fell(e)) => return Err(e),
-        Err(Ended::Halted) => match *job.halt.borrow() {
+        Err(e) => {
+            meter.finish(what).await;
+            e
+        }
+    };
+    let why = match ended {
+        Ended::Fell(e) => return Err(e),
+        Ended::Halted => match *job.halt.borrow() {
             // No longer shared.
             Halt::Cancel => Stop::Gone,
             // Signing out or quitting: back when I am.
             _ => Stop::Offline,
         },
-        Err(Ended::Said(why)) => why,
+        Ended::Said(why) => why,
     };
     if say(&channel, &wire::stop(why)).await.is_ok() {
-        linger(job, link, &channel, LINGER_STOP).await;
+        linger(job, link, &channel, LINGER_STOP, false).await;
     }
     Err(format!("parou: {}", why.wire()))
 }
 
-/// Waits (at most `most`) for the other side to close, so what is still on
-/// its way gets there.
-async fn linger(job: &mut Job, link: &mut Link, channel: &Arc<dyn DataChannel>, most: Duration) {
-    let until = tokio::time::sleep(most);
+/// How a wait for the other side ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Heard {
+    /// They have it all (wire::got).
+    Got,
+    /// They stopped first (wire::bye).
+    Bye,
+    /// The channel or the connection closed, or the wait ran out.
+    Closed,
+    /// What was still on its way stopped getting there (nothing of it
+    /// acknowledged for STALL): the rest never arrived.
+    Stalled,
+}
+
+/// Waits for the other side to say it has it all, or to close, so what is
+/// still on its way gets there: at most `most`, or, `delivering` (the whole
+/// file was handed over), `most` from when nothing of mine is left
+/// unacknowledged, and until then for as long as that keeps going down
+/// (STALL without it is a connection gone).
+async fn linger(
+    job: &mut Job,
+    link: &mut Link,
+    channel: &Arc<dyn DataChannel>,
+    most: Duration,
+    delivering: bool,
+) -> Heard {
+    let left = || async { channel.outstanding_bytes().await.unwrap_or(0) };
+    let mut before = if delivering { left().await } else { 0 };
+    let wait = |bytes: usize| if bytes == 0 { most } else { STALL };
+    let until = tokio::time::sleep(wait(before));
     tokio::pin!(until);
+    let mut look = tokio::time::interval(PROGRESS_EVERY);
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            ev = channel.poll() => {
-                if matches!(ev, Some(DataChannelEvent::OnClose) | None) {
-                    return;
+            _ = look.tick(), if delivering && before > 0 => {
+                let now = left().await;
+                if now < before {
+                    until.as_mut().reset(tokio::time::Instant::now() + wait(now));
                 }
+                before = now;
             }
+            ev = channel.poll() => match ev {
+                Some(DataChannelEvent::OnClose) | None => return Heard::Closed,
+                Some(DataChannelEvent::OnMessage(m)) if m.is_string => match said(&m.data) {
+                    Some(Said::Got) => return Heard::Got,
+                    Some(Said::Bye) => return Heard::Bye,
+                    _ => {}
+                },
+                Some(_) => {}
+            },
             ev = link.events.recv() => {
                 if matches!(
                     ev,
@@ -193,11 +280,13 @@ async fn linger(job: &mut Job, link: &mut Link, channel: &Arc<dyn DataChannel>, 
                         RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
                     )) | None
                 ) {
-                    return;
+                    return Heard::Closed;
                 }
             }
-            () = &mut until => return,
-            _ = job.halt.changed() => return,
+            () = &mut until => {
+                return if before > 0 { Heard::Stalled } else { Heard::Closed };
+            }
+            _ = job.halt.changed() => return Heard::Closed,
         }
     }
 }
@@ -218,6 +307,7 @@ async fn transfer(
     link: &mut Link,
     channel: &Arc<dyn DataChannel>,
     list: Arc<Vec<Hash>>,
+    gauge: &Gauge,
 ) -> Result<(), Ended> {
     let (to, msg, id, sid) = (job.from, job.msg, job.id.clone(), job.sid.clone());
     let tell = |data: Value| d.tell(to, msg, &id, wire::signal(&sid, data));
@@ -273,11 +363,15 @@ async fn transfer(
                         Some(turn) => break turn,
                         None => return Err(fell("sem vez")),
                     },
-                    ev = channel.poll() => {
-                        if matches!(ev, Some(DataChannelEvent::OnClose) | None) {
+                    ev = channel.poll() => match ev {
+                        Some(DataChannelEvent::OnClose) | None => return Err(fell("desistiram")),
+                        Some(DataChannelEvent::OnMessage(m))
+                            if m.is_string && said(&m.data) == Some(Said::Bye) =>
+                        {
                             return Err(fell("desistiram"));
                         }
-                    }
+                        Some(_) => {}
+                    },
                     ev = link.events.recv() => match ev {
                         Some(LinkEv::Candidate(c)) => tell(link.candidate(c).await),
                         Some(LinkEv::State(
@@ -295,6 +389,8 @@ async fn transfer(
     };
     job.going.store(true, Ordering::Relaxed);
     d.changed();
+    // The transfer's own time starts with its turn.
+    gauge.flowing();
     if hashes {
         let bytes = hash::to_bytes(&list);
         for (i, c) in bytes.chunks(wire::CHUNK).enumerate() {
@@ -306,11 +402,21 @@ async fn transfer(
     let (tx, mut rx) = mpsc::channel::<Block>(AHEAD);
     let (path, size, piece) = (job.path.clone(), job.size, job.piece);
     let reader = tokio::task::spawn_blocking(move || read(&path, size, piece, from, &list, &tx));
+    // Since when nothing was handed to the connection: waiting on the disk
+    // (the reader). Handing it over waits on the connection when its
+    // buffer is full.
+    let mut idle = std::time::Instant::now();
     let result = loop {
         tokio::select! {
             block = rx.recv() => match block {
                 Some(Block::Data(offset, bytes)) => {
-                    if let Err(e) = send_block(channel, &mut job.halt, &job.sent, offset, &bytes).await {
+                    gauge.waited_on_disk(idle.elapsed());
+                    let handing = std::time::Instant::now();
+                    let sent =
+                        send_block(channel, &mut job.halt, &job.sent, offset, &bytes).await;
+                    gauge.waited_on_net(handing.elapsed());
+                    idle = std::time::Instant::now();
+                    if let Err(e) = sent {
                         break Err(e);
                     }
                 }
@@ -321,11 +427,16 @@ async fn transfer(
                 }
                 None => break Ok(()),
             },
-            ev = channel.poll() => {
-                if matches!(ev, Some(DataChannelEvent::OnClose) | None) {
-                    break Err(fell("fecharam"));
+            ev = channel.poll() => match ev {
+                Some(DataChannelEvent::OnClose) | None => break Err(fell("fecharam")),
+                // They stopped (wire::bye): nothing more goes.
+                Some(DataChannelEvent::OnMessage(m))
+                    if m.is_string && said(&m.data) == Some(Said::Bye) =>
+                {
+                    break Err(fell("pararam de baixar"));
                 }
-            }
+                Some(_) => {}
+            },
             ev = link.events.recv() => {
                 if matches!(
                     ev,

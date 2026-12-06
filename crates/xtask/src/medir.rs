@@ -25,6 +25,16 @@
 //!                                     shared on the graphics card at each
 //!                                     quality, with nobody watching and
 //!                                     then with someone
+//!   cargo xtask medir janela          (only when asked) the window, maximized
+//!                                     in a text channel, minimized and
+//!                                     restored 20 times: what a restore
+//!                                     costs, and whether memory, handles and
+//!                                     GDI/USER objects grow with each cycle
+//!   cargo xtask medir janela-video    (only when asked) the same 5 times with
+//!                                     a 720p video of the chat playing while
+//!                                     the window is minimized
+//!   cargo xtask medir janela-bandeja  (only when asked) the window closed to
+//!                                     the tray and opened from there 10 times
 //!   --segundos N                      how long each measured phase lasts
 //!   --rotulo NOME                     keeps the numbers in
 //!                                     build/medidas/NOME.json
@@ -71,7 +81,13 @@ const PARTS: [&str; 7] = [
 ];
 
 /// Asked for by name only (not part of a plain `medir`): experiments.
-const EXTRA_PARTS: [&str; 2] = ["captura", "qualidades"];
+const EXTRA_PARTS: [&str; 5] = [
+    "captura",
+    "qualidades",
+    "janela",
+    "janela-video",
+    "janela-bandeja",
+];
 
 /// The numbers of one run, by name (milliseconds, percent, MB, MB/s).
 type Numbers = BTreeMap<String, f64>;
@@ -203,6 +219,9 @@ pub fn run(args: &[String]) -> Result {
             "midia" => media(&setup, &mut numbers)?,
             "captura" => capture(&setup, &mut numbers)?,
             "qualidades" => qualities(&setup, &mut numbers)?,
+            "janela" => window(&setup, &mut numbers, Scene::Chat)?,
+            "janela-video" => window(&setup, &mut numbers, Scene::Video)?,
+            "janela-bandeja" => window(&setup, &mut numbers, Scene::Tray)?,
             _ => files(&setup, &mut numbers)?,
         }
     }
@@ -488,6 +507,482 @@ fn media(s: &Setup, out: &mut Numbers) -> Result {
     out.insert("midia.passadas".into(), passes);
     usage_lines(out, "midia", &copies, &reports, &[("ini", "fim")]);
     Ok(())
+}
+
+/// What `janela` has on screen as it minimizes and restores.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scene {
+    /// A text channel and its messages, nothing moving.
+    Chat,
+    /// A 720p video of the chat (12 s long) started 1.5 s before each
+    /// minimize: it plays while the window is minimized and ends before
+    /// it is restored, so a restore costs what the restore does, not the
+    /// video playing on.
+    Video,
+    /// The text channel, the window closed to the tray (its X, as the
+    /// settings have it by default) and opened from there, as the tray's
+    /// "Abrir" does.
+    Tray,
+}
+
+/// Visible and idle before the first minimize, to compare with.
+const WINDOW_IDLE_MS: f64 = 10_000.0;
+
+/// After a restore, how long its cost is counted (the rest of the time
+/// restored is the idle it comes back to); after a minimize, the same.
+const RESTORE_MS: f64 = 3_000.0;
+const MINIMIZE_MS: f64 = 2_000.0;
+
+/// `janela` and `janela-video`: the window minimized and restored again and
+/// again, as from the taskbar, maximized as it opens outside the tests (and
+/// restored, it comes back maximized). What a restore costs the processor
+/// beyond the idle the app goes back to, and whether memory, handles and
+/// Windows' GDI and USER objects come back where they were after each
+/// cycle: a leak grows with every one. Minimized without activating
+/// another window, so whatever has the keyboard keeps it.
+fn window(s: &Setup, out: &mut Numbers, scene: Scene) -> Result {
+    // How long minimized and restored, and how much of the end of each
+    // restored time belongs to the next cycle (the video starting again),
+    // not to the idle a restore goes back to.
+    let (part, cycles, down, up, lead) = match scene {
+        Scene::Chat => ("janela", 20usize, 5_000.0, 5_000.0, 0.0),
+        Scene::Video => ("janela-video", 5usize, 12_000.0, 6_000.0, 1_700.0),
+        Scene::Tray => ("janela-bandeja", 10usize, 5_000.0, 5_000.0, 0.0),
+    };
+    println!(
+        "==> Janela {}: maximizada, {} {cycles} vezes",
+        match scene {
+            Scene::Chat => "num canal de texto",
+            Scene::Video => "com um vídeo 720p tocando enquanto está minimizada",
+            Scene::Tray => "num canal de texto",
+        },
+        match scene {
+            Scene::Tray => "fechada na bandeja e aberta de lá",
+            _ => "minimizada e restaurada",
+        }
+    );
+    let (t, room, dir) = room(s, 3, 30)?;
+    let video = root().join("build").join("medidas").join("teste-720p.mp4");
+    // Time to start, sign in and maximize; then idle, then the cycles.
+    let start = wall_ms() + 30_000.0;
+    let first = start + WINDOW_IDLE_MS;
+    let minimize_at = |i: usize| first + i as f64 * (down + up);
+    let end = minimize_at(cycles) + 2_000.0;
+    let mut steps = format!("{LEFT}|go:first-server|maximizar|");
+    if scene == Scene::Video {
+        steps += &format!("video-teste:{v}|media:{v}|", v = video.display());
+    }
+    steps += &format!("until:{start:.0}|mark:ini|");
+    if scene == Scene::Video {
+        // Steps go 1.5 s after the one before: each `play` 1.5 s before
+        // its minimize.
+        for i in 0..cycles {
+            steps += &format!("until:{:.0}|play:0|", minimize_at(i) - 3_000.0);
+        }
+    }
+    steps += &format!("until:{end:.0}|mark:fim");
+    let limit = ((end - wall_ms()) / 1000.0).ceil() as u64 + 60;
+    let mut cmd = command(s, &t, &dir, "ana", &room.tokens[0], &steps, None, limit);
+    if scene == Scene::Tray {
+        // With the tray, the window's X puts it there (without, it quits).
+        cmd.env_remove("PROSA_NO_TRAY");
+    }
+    let mut copy = Copy {
+        who: "ana",
+        child: cmd.spawn()?,
+        samples: Vec::new(),
+    };
+    let profile = dir.join("perfil-ana");
+    // Put away and brought back, the way the scene does it.
+    let away = |hwnd: isize| match scene {
+        Scene::Tray => close_to_tray(hwnd),
+        _ => show(hwnd, false),
+    };
+    let back_again = |hwnd: isize| match scene {
+        Scene::Tray => open_from_tray(&profile),
+        _ => show(hwnd, true),
+    };
+    let is_away = |hwnd: isize| match scene {
+        Scene::Tray => !window_visible(hwnd),
+        _ => window_state(hwnd).0,
+    };
+
+    // Its window, maximized by now.
+    sample_until(&mut copy, start - 1_000.0, 250)?;
+    let Some(hwnd) = window_of(copy.child.id()) else {
+        let _ = copy.child.kill();
+        fail!("não achei a janela do app");
+    };
+    let (iconic, zoomed) = window_state(hwnd);
+    if iconic || !zoomed {
+        println!("    aviso: a janela não estava maximizada antes do primeiro ciclo");
+    }
+    let mut times = Vec::new();
+    let mut off = 0;
+    for i in 0..cycles {
+        sample_until(&mut copy, minimize_at(i), 50)?;
+        let minimized = wall_ms();
+        away(hwnd);
+        sample_until(&mut copy, minimize_at(i) + down, 50)?;
+        if !is_away(hwnd) {
+            off += 1;
+        }
+        let restored = wall_ms();
+        back_again(hwnd);
+        sample_until(&mut copy, restored + 500.0, 50)?;
+        let (iconic, zoomed) = window_state(hwnd);
+        if iconic || !zoomed || !window_visible(hwnd) {
+            off += 1;
+        }
+        times.push((minimized, restored));
+    }
+    if off > 0 {
+        println!(
+            "    aviso: {off} vez(es) a janela não ficou como pedido (minimizada ou maximizada)"
+        );
+    }
+    sample_until(&mut copy, minimize_at(cycles), 50)?;
+    let mut copies = vec![copy];
+    let reports = finish(&mut copies, &dir, limit)?;
+    let c = &copies[0];
+    let report = &reports[0];
+    let samples = &c.samples;
+
+    // The idle a restore goes back to, and the app's while minimized.
+    let idle = rate(samples, start + 2_000.0, first - 200.0);
+    let ends: Vec<f64> = (1..=cycles).map(|i| minimize_at(i) - lead).collect();
+    let back: Vec<f64> = times
+        .iter()
+        .zip(&ends)
+        .filter_map(|((_, r), next)| rate(samples, r + RESTORE_MS, next - 200.0))
+        .collect();
+    let hidden: Vec<f64> = times
+        .iter()
+        .filter_map(|(m, r)| rate(samples, m + MINIMIZE_MS, r - 100.0))
+        .collect();
+    let (back, hidden) = (median(&back), median(&hidden));
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+
+    println!(
+        "    ciclo  restaurar  pico em 1 s  minimizar   privada   na RAM: antes · minimizada · \
+         depois   faltas   handles   GDI  USER"
+    );
+    let mut restore_ms = Vec::new();
+    let mut peaks = Vec::new();
+    let mut minimize_ms = Vec::new();
+    let mut faults = Vec::new();
+    let mut rows = Vec::new();
+    for (i, (&(m, r), &next)) in times.iter().zip(&ends).enumerate() {
+        let spent = |a: f64, b: f64| Some(cpu_at(samples, b)? - cpu_at(samples, a)?);
+        let restore = spent(r - 100.0, r + RESTORE_MS).map(|x| x - back * (RESTORE_MS + 100.0));
+        let minimize =
+            spent(m - 100.0, m + MINIMIZE_MS).map(|x| x - hidden * (MINIMIZE_MS + 100.0));
+        // The busiest second around the restore, as Task Manager would see
+        // it (it shows each second's share).
+        let peak = (0..50)
+            .filter_map(|k| {
+                let a = r - 500.0 + f64::from(k) * 50.0;
+                rate(samples, a, a + 1_000.0)
+            })
+            .fold(0.0, f64::max)
+            * 100.0;
+        let before = last_before(samples, m);
+        let during = last_before(samples, r);
+        let after = last_before(samples, r + RESTORE_MS);
+        let settled = last_before(samples, next - 200.0);
+        let (Some(restore), Some(minimize), Some(before), Some(during), Some(after), Some(end)) =
+            (restore, minimize, before, during, after, settled)
+        else {
+            println!("    {:>5}: sem amostras", i + 1);
+            continue;
+        };
+        let faulted = after
+            .faults
+            .saturating_sub(last_before(samples, r - 100.0).map_or(0, |s| s.faults));
+        println!(
+            "    {:>5}  {restore:>6.0} ms  {peak:>6.1} %     {minimize:>5.0} ms  {:>6.1} MB   \
+             {:>6.1} · {:>6.1} · {:>6.1} MB  {faulted:>7}  {:>8}  {:>4}  {:>4}",
+            i + 1,
+            end.private_mb,
+            before.working_mb,
+            during.working_mb,
+            after.working_mb,
+            end.handles,
+            end.gdi,
+            end.user,
+        );
+        restore_ms.push(restore);
+        peaks.push(peak);
+        minimize_ms.push(minimize);
+        faults.push(f64::from(faulted));
+        rows.push((*end, before.working_mb, during.working_mb));
+    }
+    // Every sample, to look at again without running it all.
+    let raw = dir.join(format!("{part}-amostras.json"));
+    let kept: Vec<Value> = samples
+        .iter()
+        .map(|s| {
+            json!([
+                s.at,
+                s.cpu_ms,
+                s.private_mb,
+                s.working_mb,
+                s.own_mb,
+                s.faults,
+                s.handles,
+                s.gdi,
+                s.user
+            ])
+        })
+        .collect();
+    let cycles_at: Vec<Value> = times.iter().map(|(m, r)| json!([m, r])).collect();
+    std::fs::write(
+        &raw,
+        serde_json::to_vec(&json!({ "ciclos": cycles_at, "amostras": kept }))?,
+    )?;
+    println!("    amostras: {}", raw.display());
+    if rows.len() < 2 {
+        fail!("ciclos sem amostras suficientes");
+    }
+    let (first_end, last_end) = (rows[0].0, rows[rows.len() - 1].0);
+    let trend =
+        |f: fn(&Sample) -> f64| slope(&rows.iter().map(|(s, _, _)| f(s)).collect::<Vec<_>>());
+    let per_cycle = trend(|s| s.private_mb);
+    println!(
+        "    parada: {:.2} % de um núcleo visível · {:.2} % minimizada",
+        idle.unwrap_or(0.0) * 100.0,
+        hidden * 100.0
+    );
+    println!(
+        "    restaurar: {:.0} ms de processador a mais (de {:.0} a {:.0}); o segundo mais cheio, \
+         {:.1} % de um núcleo ({:.2} % do processador inteiro, {cores:.0} núcleos lógicos)",
+        median(&restore_ms),
+        restore_ms.iter().copied().fold(f64::INFINITY, f64::min),
+        restore_ms.iter().copied().fold(0.0, f64::max),
+        median(&peaks),
+        median(&peaks) / cores,
+    );
+    println!(
+        "    minimizar: {:.0} ms · faltas de página ao restaurar: {:.0}",
+        median(&minimize_ms),
+        median(&faults)
+    );
+    println!(
+        "    privada: {:.1} MB no fim do primeiro ciclo, {:.1} MB no último ({per_cycle:+.2} MB \
+         por ciclo) · handles {} → {} · GDI {} → {} · USER {} → {}",
+        first_end.private_mb,
+        last_end.private_mb,
+        first_end.handles,
+        last_end.handles,
+        first_end.gdi,
+        last_end.gdi,
+        first_end.user,
+        last_end.user,
+    );
+    println!(
+        "    na RAM: {:.0} MB antes de minimizar, {:.0} MB minimizada",
+        median(&rows.iter().map(|r| r.1).collect::<Vec<_>>()),
+        median(&rows.iter().map(|r| r.2).collect::<Vec<_>>()),
+    );
+    let key = |name: &str| format!("{part}.{name}");
+    out.insert(key("parada.cpu"), idle.unwrap_or(0.0) * 100.0);
+    out.insert(key("minimizada.cpu"), hidden * 100.0);
+    out.insert(key("restaurar.ms"), median(&restore_ms));
+    out.insert(
+        key("restaurar.ms_max"),
+        restore_ms.iter().copied().fold(0.0, f64::max),
+    );
+    out.insert(key("restaurar.pico"), median(&peaks));
+    out.insert(key("minimizar.ms"), median(&minimize_ms));
+    out.insert(key("restaurar.faltas"), median(&faults));
+    out.insert(key("privada.inicio"), first_end.private_mb);
+    out.insert(key("privada.fim"), last_end.private_mb);
+    out.insert(key("privada.por_ciclo"), per_cycle);
+    out.insert(key("handles.por_ciclo"), trend(|s| f64::from(s.handles)));
+    out.insert(key("gdi.fim"), f64::from(last_end.gdi));
+    out.insert(key("user.fim"), f64::from(last_end.user));
+    out.insert(
+        key("ram.antes"),
+        median(&rows.iter().map(|r| r.1).collect::<Vec<_>>()),
+    );
+    out.insert(
+        key("ram.minimizada"),
+        median(&rows.iter().map(|r| r.2).collect::<Vec<_>>()),
+    );
+    if let Some(p) = report["problem"].as_str().filter(|p| !p.is_empty()) {
+        println!("    aviso: o app terminou com \"{p}\"");
+    }
+    Ok(())
+}
+
+/// Samples `c` every `every_ms` until the clock reaches `until` (ms since
+/// 1970); the app must still be running.
+fn sample_until(c: &mut Copy, until: f64, every_ms: u64) -> Result {
+    while wall_ms() < until {
+        if c.child.try_wait()?.is_some() {
+            fail!("o app de {} fechou antes da hora", c.who);
+        }
+        if let Some(s) = sample(&c.child) {
+            c.samples.push(s);
+        }
+        let left = (until - wall_ms()).max(0.0);
+        std::thread::sleep(Duration::from_millis(every_ms.min(left as u64 + 1)));
+    }
+    Ok(())
+}
+
+/// The app's window: the visible one of process `pid` titled "Babu Tela".
+fn window_of(pid: u32) -> Option<isize> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    };
+    struct Find {
+        pid: u32,
+        found: Option<isize>,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, data: LPARAM) -> windows_sys::core::BOOL {
+        // SAFETY: `data` is the `Find` handed to EnumWindows below, alive
+        // for the whole enumeration; the rest are plain queries.
+        unsafe {
+            let find = &mut *(data as *mut Find);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != find.pid || IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut title = [0u16; 64];
+            let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+            if String::from_utf16_lossy(&title[..n.max(0) as usize]) == "Babu Tela" {
+                find.found = Some(hwnd as isize);
+                return 0;
+            }
+            1
+        }
+    }
+    let mut find = Find { pid, found: None };
+    // SAFETY: the callback only reads `find` through the pointer, which
+    // outlives the call.
+    unsafe { EnumWindows(Some(each), std::ptr::from_mut(&mut find) as LPARAM) };
+    find.found
+}
+
+/// Minimized (without activating another window) or restored (to how it
+/// was: maximized).
+fn show(hwnd: isize, restore: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SW_SHOWMINNOACTIVE, ShowWindow};
+    // SAFETY: a window handle; a stale one makes the call fail harmlessly.
+    unsafe {
+        ShowWindow(
+            hwnd as _,
+            if restore {
+                SW_RESTORE
+            } else {
+                SW_SHOWMINNOACTIVE
+            },
+        )
+    };
+}
+
+/// Whether the window is minimized, and whether maximized.
+fn window_state(hwnd: isize) -> (bool, bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed};
+    // SAFETY: read-only queries on a window handle.
+    unsafe { (IsIconic(hwnd as _) != 0, IsZoomed(hwnd as _) != 0) }
+}
+
+/// Whether the window is shown (not in the tray).
+fn window_visible(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    // SAFETY: a read-only query on a window handle.
+    unsafe { IsWindowVisible(hwnd as _) != 0 }
+}
+
+/// Into the tray, as the window's X does.
+fn close_to_tray(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    // SAFETY: posting a message to a window handle; a stale one just fails.
+    unsafe { PostMessageW(hwnd as _, WM_CLOSE, 0, 0) };
+}
+
+/// Out of the tray, as its "Abrir" does: the way a second copy of the app
+/// tells the first to show itself (the app's winsys.rs, single_instance),
+/// for the copy with the test profile `profile`.
+fn open_from_tray(profile: &Path) {
+    use sha2::{Digest, Sha256};
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    // The app's Shell::instance_id for a test profile.
+    let id = Sha256::digest(profile.to_string_lossy().as_bytes());
+    let name: Vec<u16> = format!("Local\\com.prosa.app.{}.show", hex::encode(&id[..6]))
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: the name is NUL-terminated; the handle is closed here.
+    unsafe {
+        let event = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if !event.is_null() {
+            SetEvent(event);
+            CloseHandle(event);
+        }
+    }
+}
+
+/// The processor time used by `t` (ms since 1970), between the samples
+/// around it.
+fn cpu_at(samples: &[Sample], t: f64) -> Option<f64> {
+    let i = samples.iter().position(|s| s.at >= t)?;
+    if i == 0 {
+        return (samples[0].at - t < 100.0).then_some(samples[0].cpu_ms);
+    }
+    let (a, b) = (samples[i - 1], samples[i]);
+    if b.at - a.at > 500.0 {
+        return None;
+    }
+    let k = (t - a.at) / (b.at - a.at);
+    Some(a.cpu_ms + (b.cpu_ms - a.cpu_ms) * k)
+}
+
+/// Processor time per wall time between `a` and `b` (1.0 is one core).
+fn rate(samples: &[Sample], a: f64, b: f64) -> Option<f64> {
+    (b > a).then_some(())?;
+    Some((cpu_at(samples, b)? - cpu_at(samples, a)?) / (b - a))
+}
+
+fn last_before(samples: &[Sample], t: f64) -> Option<&Sample> {
+    samples.iter().rev().find(|s| s.at <= t)
+}
+
+fn median(v: &[f64]) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    let n = s.len();
+    if n % 2 == 1 {
+        s[n / 2]
+    } else {
+        (s[n / 2 - 1] + s[n / 2]) / 2.0
+    }
+}
+
+/// The least-squares slope of `v` against its index: how much it grows per
+/// step.
+fn slope(v: &[f64]) -> f64 {
+    let n = v.len() as f64;
+    if n < 2.0 {
+        return 0.0;
+    }
+    let mean_x = (n - 1.0) / 2.0;
+    let mean_y = v.iter().sum::<f64>() / n;
+    let (mut num, mut den) = (0.0, 0.0);
+    for (i, y) in v.iter().enumerate() {
+        let dx = i as f64 - mean_x;
+        num += dx * (y - mean_y);
+        den += dx * dx;
+    }
+    num / den
 }
 
 fn voice(s: &Setup, out: &mut Numbers) -> Result {
@@ -1046,6 +1541,14 @@ struct Sample {
     working_mb: f64,
     /// In RAM and not shared with other processes: Task Manager's "Memory".
     own_mb: f64,
+    /// Page faults so far: mostly pages Windows took out of the working set
+    /// and hands back when they are touched again.
+    faults: u32,
+    /// Kernel handles, and Windows' GDI and USER objects: what a leak of any
+    /// of them keeps raising.
+    handles: u32,
+    gdi: u32,
+    user: u32,
 }
 
 struct Copy {
@@ -1071,6 +1574,26 @@ fn launch(
     voice: Option<&str>,
     limit_s: u64,
 ) -> Result<Copy> {
+    let mut cmd = command(s, t, dir, who, token, steps, voice, limit_s);
+    Ok(Copy {
+        who,
+        child: cmd.spawn()?,
+        samples: Vec::new(),
+    })
+}
+
+/// How `launch` starts a copy, for a part that changes something first.
+#[allow(clippy::too_many_arguments)]
+fn command(
+    s: &Setup,
+    t: &T,
+    dir: &Path,
+    who: &str,
+    token: &str,
+    steps: &str,
+    voice: Option<&str>,
+    limit_s: u64,
+) -> Command {
     let mut cmd = Command::new(&s.exe);
     cmd.env("PROSA_USERDATA", dir.join(format!("perfil-{who}")))
         .env("PROSA_NO_TRAY", "1")
@@ -1089,11 +1612,7 @@ fn launch(
     for (k, v) in &s.env {
         cmd.env(k, v);
     }
-    Ok(Copy {
-        who,
-        child: cmd.spawn()?,
-        samples: Vec::new(),
-    })
+    cmd
 }
 
 /// Samples the copies until they all end, then reads their reports.
@@ -1176,7 +1695,9 @@ fn sample(child: &Child) -> Option<Sample> {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
     };
-    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    use windows_sys::Win32::System::Threading::{
+        GR_GDIOBJECTS, GR_USEROBJECTS, GetGuiResources, GetProcessHandleCount, GetProcessTimes,
+    };
     let handle = child.as_raw_handle();
     let zero = FILETIME {
         dwLowDateTime: 0,
@@ -1206,6 +1727,16 @@ fn sample(child: &Child) -> Option<Sample> {
     let ms = |t: FILETIME| {
         ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) as f64 / 10_000.0
     };
+    let mut handles = 0u32;
+    // SAFETY: as above; the pointer is to a local. Failing leaves 0.
+    unsafe { GetProcessHandleCount(handle, &mut handles) };
+    // SAFETY: as above; plain queries.
+    let (gdi, user_objects) = unsafe {
+        (
+            GetGuiResources(handle, GR_GDIOBJECTS),
+            GetGuiResources(handle, GR_USEROBJECTS),
+        )
+    };
     const MB: f64 = 1024.0 * 1024.0;
     Some(Sample {
         at: wall_ms(),
@@ -1213,6 +1744,10 @@ fn sample(child: &Child) -> Option<Sample> {
         private_mb: mem.PrivateUsage as f64 / MB,
         working_mb: mem.WorkingSetSize as f64 / MB,
         own_mb: mem.PrivateWorkingSetSize as f64 / MB,
+        faults: mem.PageFaultCount,
+        handles,
+        gdi,
+        user: user_objects,
     })
 }
 

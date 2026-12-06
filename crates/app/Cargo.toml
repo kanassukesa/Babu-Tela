@@ -31,8 +31,8 @@ futures-util.workspace = true
 hex.workspace = true
 image.workspace = true
 libcrux-kem.workspace = true
+memmap2.workspace = true
 nokhwa.workspace = true
-open.workspace = true
 openh264.workspace = true
 openh264-sys2.workspace = true
 opus.workspace = true
@@ -63,6 +63,7 @@ webrtc.workspace = true
 zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+clipboard-win.workspace = true
 windows.workspace = true
 windows-capture.workspace = true
 windows-core.workspace = true

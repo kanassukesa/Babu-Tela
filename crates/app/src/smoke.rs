@@ -118,6 +118,9 @@ pub struct Smoke {
     clicked: Arc<Mutex<Option<String>>>,
     /// What Windows kept of a test notification (its launch), or why not.
     toast_history: Arc<Mutex<Option<serde_json::Value>>>,
+    /// What the notification center held of this app at the last
+    /// `central` step, or why it could not be read.
+    center: Arc<Mutex<Option<serde_json::Value>>>,
     /// The call as it was at the `note` steps, by label.
     notes: serde_json::Map<String, serde_json::Value>,
     /// Since when a step that waits (`holds`) has been holding the run.
@@ -181,6 +184,7 @@ impl Smoke {
                 .filter(|s| !s.is_empty()),
             clicked: Arc::new(Mutex::new(None)),
             toast_history: Arc::new(Mutex::new(None)),
+            center: Arc::new(Mutex::new(None)),
             notes: serde_json::Map::new(),
             holding: None,
             marks: serde_json::Map::new(),
@@ -424,6 +428,27 @@ impl Smoke {
             let whole = core.direct.report()["completed"].as_u64().unwrap_or(0);
             return self.hold_while(secs, 600, whole < n.parse().unwrap_or(1));
         }
+        // wait-slides:<seconds>: the presentation in the call went whole:
+        // all of someone else's slides are here, or, presenting, every
+        // slide of mine went to everyone receiving it.
+        if let Some(secs) = step.strip_prefix("wait-slides:") {
+            let report = core.voice.slides().report();
+            let mine = &report["mine"];
+            let whole = if mine.is_null() {
+                report["theirs"].as_array().is_some_and(|l| {
+                    l.iter().any(|t| {
+                        let count = t["count"].as_u64().unwrap_or(0);
+                        count > 0 && t["received"].as_u64() == Some(count)
+                    })
+                })
+            } else {
+                let count = mine["count"].as_u64().unwrap_or(0);
+                mine["sentTo"].as_object().is_some_and(|to| {
+                    count > 0 && !to.is_empty() && to.values().all(|n| n.as_u64() == Some(count))
+                })
+            };
+            return self.hold_while(secs, 120, !whole);
+        }
         // wait-musica:<seconds>: the song at the head of the queue plays
         // (or no link is being read and the queue is empty: it failed).
         if let Some(secs) = step.strip_prefix("wait-musica:") {
@@ -435,6 +460,15 @@ impl Smoke {
             };
             return self.hold_while(secs, 120, waiting);
         }
+        // wait-colado:<seconds>: every picture pasted is on the next
+        // message (or failed); wait-copiado:<seconds>: every "Copiar
+        // imagem" is on the clipboard (or failed).
+        if let Some(secs) = step.strip_prefix("wait-colado:") {
+            return self.hold_while(secs, 30, core.pasting > 0);
+        }
+        if let Some(secs) = step.strip_prefix("wait-copiado:") {
+            return self.hold_while(secs, 30, !core.copying.is_empty());
+        }
         // wait-salvo:<seconds>: every file saved with "Baixar" is down (or
         // failed).
         if let Some(secs) = step.strip_prefix("wait-salvo:") {
@@ -443,6 +477,24 @@ impl Smoke {
                 .values()
                 .any(|s| matches!(s, crate::core::Saved::Going(_)));
             return self.hold_while(secs, 60, going);
+        }
+        // wait-quadro:<seconds>: the board of tasks on screen came, and
+        // nothing of mine on it is still on its way.
+        if let Some(secs) = step.strip_prefix("wait-quadro:") {
+            let settled = board_on_screen(core)
+                .and_then(|cid| core.boards.get(&cid))
+                .is_some_and(|b| b.loaded && !b.loading && b.local.is_empty());
+            return self.hold_while(secs, 30, !settled);
+        }
+        // wait-tarefa:<title>:<seconds>: a task with that title is on the
+        // board on screen (someone else's, say), opened.
+        if let Some(rest) = step.strip_prefix("wait-tarefa:") {
+            let (title, secs) = rest.rsplit_once(':').unwrap_or((rest, "30"));
+            let there = board_on_screen(core)
+                .and_then(|cid| core.boards.get(&cid))
+                .and_then(|b| crate::ui::tasks::find_task(b, title))
+                .is_some();
+            return self.hold_while(secs, 30, !there);
         }
         let Some(secs) = step.strip_prefix("wait-sent:") else {
             return false;
@@ -504,7 +556,7 @@ impl Smoke {
                 let target = core.current_server().and_then(|s| {
                     s.channels
                         .iter()
-                        .find(|c| !c.is_voice())
+                        .find(|c| c.has_messages())
                         .map(|c| (s.id, c.id))
                 });
                 if let Some((server, channel)) = target {
@@ -573,7 +625,9 @@ impl Smoke {
             // (core.rs `SettingsTab::key`).
             ("aba-config", key) => {
                 if let Some(crate::core::Modal::Settings { tab, .. }) = &mut core.modal
-                    && let Some(t) = crate::core::SettingsTab::ALL.iter().find(|t| t.key() == key)
+                    && let Some(t) = crate::core::SettingsTab::ALL
+                        .iter()
+                        .find(|t| t.key() == key)
                 {
                     *tab = *t;
                 }
@@ -649,9 +703,7 @@ impl Smoke {
             // tema:<base>:<accent>, each a hex colour or "-" for the app's
             // own: the theme Configurações > Aparência sets.
             ("tema", rest) => {
-                let rgb = |v: &str| {
-                    crate::theme::parse_hex(v).map(|c| [c.r(), c.g(), c.b()])
-                };
+                let rgb = |v: &str| crate::theme::parse_hex(v).map(|c| [c.r(), c.g(), c.b()]);
                 let (base, accent) = rest.split_once(':').unwrap_or((rest, "-"));
                 core.set_theme(rgb(base), rgb(accent));
             }
@@ -683,6 +735,19 @@ impl Smoke {
             ("open", "profile") => {
                 let uid = core.me_id();
                 core.open_modal(Modal::Profile { uid });
+            }
+            // perfil:<user name> opens their profile, as a click on them in
+            // the members' list does.
+            ("perfil", who) => {
+                match core
+                    .users
+                    .values()
+                    .find(|u| u.username == who)
+                    .map(|u| u.id)
+                {
+                    Some(uid) => core.open_modal(Modal::Profile { uid }),
+                    None => self.misses.push(step.to_owned()),
+                }
             }
             ("open", "edit-channel") => {
                 if let Some(cid) = core.view.channel() {
@@ -810,6 +875,23 @@ impl Smoke {
                 }
                 return Duration::from_secs(2);
             }
+            // responder: "Responder" on the newest message in the open
+            // channel, as its toolbar does.
+            ("responder", _) => {
+                let last = core
+                    .view
+                    .channel()
+                    .and_then(|c| core.msgs.get(&c))
+                    .and_then(|m| m.list.last())
+                    .cloned();
+                match last {
+                    Some(m) => {
+                        core.reply = Some(m);
+                        core.focus_composer = true;
+                    }
+                    None => self.misses.push(step.to_owned()),
+                }
+            }
             ("type", text) => {
                 if let Some(cid) = core.view.channel() {
                     *core.draft(cid) = text.to_owned();
@@ -833,6 +915,8 @@ impl Smoke {
                         .collect(),
                 );
             }
+            // remover-anexo:<i>: the X on the i-th file waiting to go.
+            ("remover-anexo", i) => core.remove_file(i.parse().unwrap_or(0)),
             // The X on the newest send's bar.
             ("cancel-send", _) => {
                 if let Some(id) = core.sending.last().map(|s| s.id) {
@@ -845,7 +929,8 @@ impl Smoke {
             // nothing left to do once they get here.
             (
                 "wait-sent" | "burst" | "until" | "wait-anims" | "wait-emoji" | "wait-direto-msg"
-                | "wait-direto-pct" | "wait-direto" | "wait-servido" | "wait-salvo" | "wait-musica",
+                | "wait-direto-pct" | "wait-direto" | "wait-servido" | "wait-salvo" | "wait-musica"
+                | "wait-colado" | "wait-copiado" | "wait-slides" | "wait-quadro" | "wait-tarefa",
                 _,
             ) => {}
             // direto:on|off: the composer's "Enviar direto", for the files
@@ -876,6 +961,12 @@ impl Smoke {
                     Some(id) => core.direct.resume(&id),
                     None => self.misses.push(step.to_owned()),
                 }
+            }
+            // cair: the app goes down at once, as in a crash: no report,
+            // and nothing it holds is written or closed on the way out.
+            ("cair", _) => {
+                crate::logln!("smoke: o app cai aqui, de propósito");
+                std::process::exit(3);
             }
             // emoji-search:<words> searches in the open emoji picker.
             ("emoji-search", words) => {
@@ -934,7 +1025,8 @@ impl Smoke {
                 return Duration::from_secs(2);
             }
             // parar-de-assistir:<user name> and assistir:<user name>: the
-            // buttons on their screen share's tile.
+            // buttons on their screen share's tile (mine too: whether my
+            // tile shows what I share).
             ("parar-de-assistir" | "assistir", who) => {
                 match core
                     .users
@@ -1143,6 +1235,7 @@ impl Smoke {
                                 name,
                                 kind,
                                 direct: None,
+                                voice: None,
                             }
                         })
                         .collect();
@@ -1190,6 +1283,21 @@ impl Smoke {
                 }
                 return Duration::from_secs(2);
             }
+            // abrir-link:<address>: opens it in the browser as a click on a
+            // link in a message does, noting the moment (`link:<n>` in the
+            // marks) for a test to time how soon the browser has it.
+            ("abrir-link", url) => {
+                let n = self.marks.keys().filter(|k| k.starts_with("link:")).count();
+                self.marks
+                    .insert(format!("link:{n}"), json!(crate::probe::wall_ms()));
+                crate::ui::chat::open_external(url.to_owned());
+            }
+            // copiar-imagem:<n>: "Copiar imagem" on the n-th attachment of
+            // the newest message (see wait-copiado).
+            ("copiar-imagem", n) => match newest_attachment(core, n) {
+                Some(a) => core.copy_image(a),
+                None => self.misses.push(step.to_owned()),
+            },
             // Plays the n-th attachment of the newest message.
             ("play", n) => {
                 if let Some(a) = newest_attachment(core, n) {
@@ -1383,6 +1491,41 @@ impl Smoke {
                     self.misses.push(at.to_owned());
                 }
             },
+            // arrastar-para:<from>><to> drags what is at one target and
+            // lets it go over the top of another (a card before another
+            // card: `tarefa:Um>tarefa:Dois`).
+            ("arrastar-para", rest) => {
+                let ends = rest
+                    .split_once('>')
+                    .and_then(|(a, b)| Some((target_rect(a)?, target_rect(b)?)));
+                match ends {
+                    Some((a, b)) => {
+                        let from = a.center();
+                        let to = b.lerp_inside(egui::vec2(0.5, 0.2));
+                        self.input.push_back(vec![egui::Event::PointerMoved(from)]);
+                        self.input.push_back(vec![egui::Event::PointerButton {
+                            pos: from,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        }]);
+                        for k in 1..=20 {
+                            let p = from + (to - from) * (k as f32 / 20.0);
+                            self.input.push_back(vec![egui::Event::PointerMoved(p)]);
+                        }
+                        self.input.push_back(vec![egui::Event::PointerButton {
+                            pos: to,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }]);
+                    }
+                    None => {
+                        crate::logln!("smoke: \"{rest}\" não está na tela");
+                        self.misses.push(step.to_owned());
+                    }
+                }
+            }
             // A click on one of the app's notifications, handed over the way
             // Windows does it (through the activator's COM class):
             // activate:home, activate:first-server, or activate:<a view as
@@ -1405,6 +1548,49 @@ impl Smoke {
                 });
                 return Duration::from_secs(4);
             }
+            // central: what the notification center holds of this app (as
+            // "central" in the report): each one's title, text and what a
+            // click hands back. central:clicar then clicks the newest as
+            // Windows would (through the activator); central:limpar empties
+            // it (only for a build being tested, never the installed one's).
+            ("central", what) => {
+                let slot = self.center.clone();
+                let clicked = self.clicked.clone();
+                let what = what.to_owned();
+                std::thread::spawn(move || {
+                    let mut report = match crate::notify::center() {
+                        Ok((kept, setting)) => json!({
+                            "setting": setting,
+                            "kept": kept.iter().map(|k| json!({
+                                "title": k.title, "text": k.text, "launch": k.launch,
+                            })).collect::<Vec<_>>(),
+                        }),
+                        Err(e) => json!({ "error": e }),
+                    };
+                    match what.as_str() {
+                        "clicar" => {
+                            let newest = report["kept"]
+                                .as_array()
+                                .and_then(|k| k.last())
+                                .and_then(|k| k["launch"].as_str().map(str::to_owned));
+                            let result = match newest {
+                                Some(launch) => crate::notify::click_like_windows(&launch)
+                                    .map_or_else(|e| e, |()| "ok".to_owned()),
+                                None => "nenhuma notificação".to_owned(),
+                            };
+                            *clicked.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+                        }
+                        "limpar" => {
+                            report["cleared"] = json!(
+                                crate::notify::clear_center().map_or_else(|e| e, |()| "ok".into())
+                            );
+                        }
+                        _ => {}
+                    }
+                    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(report);
+                });
+                return Duration::from_secs(2);
+            }
             // note:<label> keeps how the call is now, for a report of a
             // call whose people leave before the end.
             ("note", label) => {
@@ -1414,6 +1600,13 @@ impl Smoke {
                     label.to_owned(),
                     json!({
                         "music": music,
+                        "memo": core.memo_report(),
+                        "media": core.media.report(),
+                        "pendingFiles": pending_files(core),
+                        "toasts": core.toasts.iter().map(|t| t.text.clone()).collect::<Vec<_>>(),
+                        "focused": core.view.channel().map(|cid| {
+                            core.ctx.memory(|m| m.has_focus(crate::ui::chat::composer_id(cid)))
+                        }),
                         "voiceStats": core.voice.stats(),
                         "voiceCall": core.voice.report(),
                         "voicePeople": people,
@@ -1435,6 +1628,20 @@ impl Smoke {
                         }),
                     }),
                 );
+                // Apart: the one above is near the macro's limit.
+                if let Some(note) = self.notes.get_mut(label) {
+                    note["view"] = json!(core.view);
+                    note["unread"] = json!(
+                        core.unread
+                            .iter()
+                            .map(|(cid, u)| (cid.to_string(), json!({ "n": u.n, "hot": u.hot })))
+                            .collect::<serde_json::Map<_, _>>()
+                    );
+                    note["board"] = board_on_screen(core).map_or(serde_json::Value::Null, |cid| {
+                        crate::ui::tasks::report(core, cid)
+                    });
+                    note["modalKind"] = json!(core.modal.as_ref().map(modal_name));
+                }
             }
             // Closes the floating menu or picker that is open.
             ("pop", "close") => core.pop = None,
@@ -1485,6 +1692,30 @@ impl Smoke {
                 }
                 return Duration::from_secs(1);
             }
+            // atalho:<keys> presses a key with Ctrl, Shift or Alt held, as
+            // the keyboard does (atalho:ctrl+v, atalho:ctrl+shift+v,
+            // atalho:shift+Insert): the clipboard's keys go the app's way
+            // from here (main.rs `raw_input_hook`).
+            ("atalho", keys) => match combo(keys) {
+                Some((key, modifiers)) => {
+                    for pressed in [true, false] {
+                        self.input.push_back(vec![egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers,
+                        }]);
+                    }
+                    return Duration::from_secs(1);
+                }
+                None => {
+                    crate::logln!("smoke: atalho desconhecido: {keys}");
+                    self.misses.push(step.to_owned());
+                }
+            },
+            // sem-foco: no field has the keyboard (a click on the messages).
+            ("sem-foco", _) => core.ctx.memory_mut(|m| m.stop_text_input()),
             // tecla:<egui's name for it> presses a key (tecla:ArrowRight,
             // tecla:PageDown), as a presenter's remote does.
             ("tecla", name) => match egui::Key::from_name(name) {
@@ -1595,9 +1826,169 @@ impl Smoke {
                 }
             }
             ("wait", ms) => return Duration::from_millis(ms.parse().unwrap_or(1000)),
+            // The boards of tasks (core/tasks.rs): go:tasks opens the
+            // server's first; criar-quadro:<name> makes one.
+            ("go", "tasks") => {
+                let target = core.current_server().and_then(|s| {
+                    s.channels
+                        .iter()
+                        .find(|c| c.is_tasks())
+                        .map(|c| (s.id, c.id))
+                });
+                match target {
+                    Some((server, channel)) => core.go_to(View::Server {
+                        server,
+                        channel: Some(channel),
+                    }),
+                    None => self.misses.push(step.to_owned()),
+                }
+            }
+            ("criar-quadro", name) => {
+                if let Some(sid) = core.view.server() {
+                    core.call(
+                        Req::post(format!("/servers/{sid}/channels"))
+                            .with(json!({ "type": "tasks", "name": name })),
+                        Then::Nothing,
+                        ErrTo::Toast,
+                    );
+                }
+                return Duration::from_secs(3);
+            }
+            (
+                "nova-coluna" | "nova-tarefa" | "abrir-tarefa" | "concluir-tarefa" | "atribuir"
+                | "prazo" | "rotulo" | "item" | "mover-tarefa" | "excluir-tarefa" | "agrupar"
+                | "minhas-tarefas" | "mostrar-concluidas" | "notas",
+                arg,
+            ) => {
+                if !self.board_step(core, verb, arg) {
+                    self.misses.push(step.to_owned());
+                }
+                return Duration::from_secs(2);
+            }
             _ => crate::logln!("smoke: passo desconhecido: {step}"),
         }
         Duration::ZERO
+    }
+
+    /// A step on the board of tasks on screen (`act`): false when what it
+    /// names is not there.
+    ///
+    /// - nova-coluna:<name>; nova-tarefa:<column>:<title>
+    /// - abrir-tarefa:<title> (its window); concluir-tarefa:<title> (its
+    ///   circle); excluir-tarefa:<title>
+    /// - atribuir:<title>:<user name>; prazo:<title>:<YYYY-MM-DD>;
+    ///   rotulo:<title>:<0 to 24>; item:<title>:<text> (to its checklist);
+    ///   notas:<title>:<text>; mover-tarefa:<title>:<column>
+    /// - agrupar:<coluna|progresso|prioridade|prazo|responsavel>;
+    ///   minhas-tarefas:on|off; mostrar-concluidas:<column>
+    fn board_step(&mut self, core: &mut Core, verb: &str, arg: &str) -> bool {
+        use crate::ui::tasks::{find_bucket, find_task};
+        let Some(cid) = board_on_screen(core) else {
+            return false;
+        };
+        let Some(b) = core.boards.get(&cid) else {
+            return false;
+        };
+        let (a, rest) = arg.split_once(':').unwrap_or((arg, ""));
+        match verb {
+            "nova-coluna" => {
+                core.new_bucket(cid, arg);
+                return true;
+            }
+            "nova-tarefa" => {
+                let Some(bucket) = find_bucket(b, a) else {
+                    return false;
+                };
+                core.new_task(cid, &bucket, rest);
+                return true;
+            }
+            "agrupar" => {
+                let Some(g) = crate::core::tasks::Group::ALL
+                    .into_iter()
+                    .find(|g| g.key() == arg)
+                else {
+                    return false;
+                };
+                if let Some(b) = core.boards.get_mut(&cid) {
+                    b.ui.group = g;
+                }
+                return true;
+            }
+            "minhas-tarefas" => {
+                if let Some(b) = core.boards.get_mut(&cid) {
+                    b.ui.mine = arg == "on";
+                }
+                return true;
+            }
+            "mostrar-concluidas" => {
+                let Some(bucket) = find_bucket(b, arg) else {
+                    return false;
+                };
+                if let Some(b) = core.boards.get_mut(&cid) {
+                    b.ui.show_done.insert(bucket);
+                }
+                return true;
+            }
+            _ => {}
+        }
+        let title =
+            if verb == "abrir-tarefa" || verb == "concluir-tarefa" || verb == "excluir-tarefa" {
+                arg
+            } else {
+                a
+            };
+        let Some(iid) = find_task(b, title) else {
+            return false;
+        };
+        let Some(mut body) = b.shown(&iid).cloned() else {
+            return false;
+        };
+        match verb {
+            "abrir-tarefa" => core.open_task(cid, &iid),
+            "concluir-tarefa" => core.toggle_done(cid, &iid),
+            "excluir-tarefa" => core.delete_item(cid, &iid),
+            "mover-tarefa" => {
+                let Some(bucket) = find_bucket(b, rest) else {
+                    return false;
+                };
+                core.place_item(cid, &iid, &bucket, None);
+            }
+            _ => {
+                match verb {
+                    "atribuir" => {
+                        let Some(uid) = core
+                            .users
+                            .values()
+                            .find(|u| u.username == rest)
+                            .map(|u| u.id)
+                        else {
+                            return false;
+                        };
+                        if !body.a.contains(&uid) {
+                            body.a.push(uid);
+                        }
+                    }
+                    "prazo" => body.d = rest.to_owned(),
+                    "rotulo" => {
+                        let Ok(n) = rest.parse::<u8>() else {
+                            return false;
+                        };
+                        if !body.l.contains(&n) {
+                            body.l.push(n);
+                        }
+                    }
+                    "item" => body.c.push(crate::e2e::tasks::Check {
+                        i: crate::e2e::tasks::check_id(),
+                        t: rest.to_owned(),
+                        k: false,
+                    }),
+                    "notas" => body.n = rest.to_owned(),
+                    _ => return false,
+                }
+                core.save_item(cid, &iid, body);
+            }
+        }
+        true
     }
 
     /// Clicks a notification that carries `launch`, from a thread of its
@@ -1629,7 +2020,14 @@ impl Smoke {
                     "attachments": m.attachments.iter().map(|a| json!({
                         "url": a.url, "name": a.name, "size": a.size, "kind": a.kind,
                         "direct": a.direct,
+                        "voice": a.voice.as_ref().map(|v| json!({
+                            "ms": v.ms, "points": v.wave.len(),
+                            "loudest": v.wave.iter().max(),
+                        })),
                     })).collect::<Vec<_>>(),
+                    "reply": m.reply.as_ref().map(|r| json!({
+                        "content": r.content, "voice": r.voice,
+                    })),
                     "sticker": m.sticker,
                     "pending": m.pending,
                 })
@@ -1647,9 +2045,7 @@ impl Smoke {
             "sending": core.sending.iter().map(|s| json!({
                 "files": s.files, "sent": s.progress.sent(), "total": s.progress.total(),
             })).collect::<Vec<_>>(),
-            "pendingFiles": core.files.iter().map(|f| json!({
-                "name": f.name, "uploaded": f.uploaded.is_some(),
-            })).collect::<Vec<_>>(),
+            "pendingFiles": pending_files(core),
             "voice": core.voice.channel_id(),
             "voiceStats": core.voice.stats(),
             "voiceCall": core.voice.report(),
@@ -1693,7 +2089,10 @@ impl Smoke {
         report["maximized"] = json!(core.shell.hwnd().map(crate::winsys::is_maximized));
         report["fullscreen"] = json!(core.ctx.input(|i| i.viewport().fullscreen));
         report["unwatched"] = json!(core.voice.unwatched());
+        report["watchingOwn"] = json!(core.voice.watching_own());
         report["draft"] = json!(core.view.channel().and_then(|c| core.drafts.get(&c)));
+        report["pasting"] = json!(core.pasting);
+        report["copying"] = json!(core.copying);
         report["mentionList"] = core.view.channel().map_or(serde_json::Value::Null, |cid| {
             crate::ui::chat::mention_report(&core.ctx, cid)
         });
@@ -1707,6 +2106,15 @@ impl Smoke {
             .hwnd()
             .map_or(serde_json::Value::Null, crate::winsys::geometry);
         report["noise"] = core.voice.noise_report();
+        // This app's notifications in Windows' center, at the last `central`.
+        report["central"] = self
+            .center
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default();
+        // The voice message being recorded or waiting to go (core/memo.rs).
+        report["memo"] = core.memo_report();
         report["music"] = self.music_report(core);
         report["slides"] = core.voice.slides().report();
         report["direct"] = core.direct.report();
@@ -1779,6 +2187,16 @@ impl Smoke {
                 .map(|s| s.name.clone())
                 .collect::<Vec<_>>()
         );
+        // The board of tasks on screen, as this copy shows it.
+        report["board"] = board_on_screen(core).map_or(serde_json::Value::Null, |cid| {
+            crate::ui::tasks::report(core, cid)
+        });
+        report["unread"] = json!(
+            core.unread
+                .iter()
+                .map(|(cid, u)| (cid.to_string(), json!({ "n": u.n, "hot": u.hot })))
+                .collect::<serde_json::Map<_, _>>()
+        );
         let _ = std::fs::write(
             &self.report,
             serde_json::to_vec_pretty(&report).unwrap_or_default(),
@@ -1824,6 +2242,38 @@ fn newest_direct(core: &Core) -> Option<(crate::model::Message, crate::model::At
         })
 }
 
+/// The files waiting to go with the next message, and where each is.
+fn pending_files(core: &Core) -> serde_json::Value {
+    json!(
+        core.files
+            .iter()
+            .map(|f| json!({
+                "name": f.name, "uploaded": f.uploaded.is_some(), "path": f.path, "size": f.size,
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
+/// "ctrl+shift+v" as a key and the modifiers held: on Windows, Ctrl is
+/// also egui's `command`, as egui-winit says.
+fn combo(keys: &str) -> Option<(egui::Key, egui::Modifiers)> {
+    let mut modifiers = egui::Modifiers::NONE;
+    let mut parts: Vec<&str> = keys.split('+').collect();
+    let key = egui::Key::from_name(parts.pop()?)?;
+    for part in parts {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" => {
+                modifiers.ctrl = true;
+                modifiers.command = true;
+            }
+            "shift" => modifiers.shift = true,
+            "alt" => modifiers.alt = true,
+            _ => return None,
+        }
+    }
+    Some((key, modifiers))
+}
+
 /// The n-th attachment of the newest message in the open channel.
 fn newest_attachment(core: &Core, n: &str) -> Option<crate::model::Attachment> {
     core.view
@@ -1832,6 +2282,13 @@ fn newest_attachment(core: &Core, n: &str) -> Option<crate::model::Attachment> {
         .and_then(|m| m.list.last())
         .and_then(|m| m.attachments.get(n.parse::<usize>().unwrap_or(0)))
         .cloned()
+}
+
+/// The board of tasks on screen, if that is what is.
+fn board_on_screen(core: &Core) -> Option<i64> {
+    core.current_channel()
+        .filter(|(_, c)| c.is_tasks())
+        .map(|(_, c)| c.id)
 }
 
 /// Which dialog is open, for the report (`new-channel-quick` is the one of
@@ -1850,7 +2307,6 @@ fn modal_name(m: &Modal) -> &'static str {
         Modal::Profile { .. } => "profile",
         Modal::Settings { .. } => "settings",
         Modal::Report { .. } => "report",
-        Modal::Reports { .. } => "reports",
         Modal::Requests { .. } => "requests",
         Modal::Confirm { .. } => "confirm",
         Modal::Player { .. } => "player",
@@ -1860,6 +2316,7 @@ fn modal_name(m: &Modal) -> &'static str {
         Modal::NewDevice => "new-device",
         Modal::Security { .. } => "security",
         Modal::Music { .. } => "music",
+        Modal::Task(_) => "task",
     }
 }
 
@@ -1873,7 +2330,7 @@ fn launch_for(core: &Core, target: &str) -> String {
             .first()
             .map_or(View::None, |s| View::Server {
                 server: s.id,
-                channel: s.channels.iter().find(|c| !c.is_voice()).map(|c| c.id),
+                channel: s.channels.iter().find(|c| c.has_messages()).map(|c| c.id),
             })
             .to_launch(),
         other => other.to_owned(),

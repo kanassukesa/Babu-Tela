@@ -51,6 +51,42 @@ pub struct FileRef {
     /// A file sent directly: its id, its pieces' root hash and piece size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub d: Option<crate::model::DirectInfo>,
+    /// A voice message recorded in the app: an older app ignores this and
+    /// plays it as any sound file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<VoiceRef>,
+}
+
+/// The most points of a voice message's shape that are read.
+pub const MAX_WAVE: usize = 256;
+
+/// A voice message, as its file's entry carries it: its length and the
+/// shape of its sound (Discord's `duration_secs` and `waveform`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoiceRef {
+    /// How long it is (ms).
+    #[serde(default)]
+    pub ms: u32,
+    /// Its loudness every 100 ms or so, a byte (0 to 255) a point, at most
+    /// MAX_WAVE of them, in base64.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub w: String,
+}
+
+impl VoiceRef {
+    pub fn new(v: &crate::model::VoiceNote) -> VoiceRef {
+        VoiceRef {
+            ms: v.ms,
+            w: prim::b64(&v.wave[..v.wave.len().min(MAX_WAVE)]),
+        }
+    }
+
+    /// As the app shows it: the points that read, MAX_WAVE at most.
+    pub fn note(&self) -> crate::model::VoiceNote {
+        let mut wave = prim::unb64(&self.w).unwrap_or_default();
+        wave.truncate(MAX_WAVE);
+        crate::model::VoiceNote { ms: self.ms, wave }
+    }
 }
 
 /// The message answered, as the sender quoted it.
@@ -65,6 +101,9 @@ pub struct Quote {
     pub x: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub st: Option<String>,
+    /// It is a voice message this long (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
 }
 
 /// An edit: of which message (the server's id and the original's random id).

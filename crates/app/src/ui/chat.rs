@@ -9,7 +9,7 @@ use egui::{
 
 use super::Acts;
 use super::widgets::{self, Button, Ib};
-use crate::core::{Action, Core, Editing, Modal, Pick, PopKind, Saved};
+use crate::core::{Action, Core, Editing, Modal, Pick, Pop, PopKind, Saved};
 use crate::giphy::{self, Frames, Lookup};
 use crate::icons::{self, Icon};
 use crate::images::{Fit, Images};
@@ -152,12 +152,60 @@ pub(super) fn download_button(
     }
 }
 
-/// Opens a web address or a file from the server in the browser.
+/// "Copiar imagem" over a picture, `side` points: lit while it goes to the
+/// clipboard.
+fn copy_button(ui: &mut Ui, core: &Core, a: &Attachment, side: f32, acts: &mut Acts) {
+    let style = if core.copying.contains(&a.url) {
+        Ib::On
+    } else {
+        Ib::Bare
+    };
+    let resp = widgets::icon_button(ui, Icon::Copy, side, style, t!("chat.copy_image"));
+    crate::smoke::target(|| format!("copiar-imagem:{}", a.name), resp.rect);
+    if resp.clicked() {
+        let a = a.clone();
+        acts.later(move |c| c.copy_image(a));
+    }
+}
+
+/// The menu of a picture in a conversation (a right click on it): copy it,
+/// save it, open it. `index`: which of message `mid`'s files it is.
+pub(super) fn image_menu(ui: &mut Ui, core: &Core, mid: i64, index: usize, acts: &mut Acts) {
+    let found = core
+        .find_msg(mid)
+        .and_then(|m| m.attachments.get(index))
+        .filter(|a| a.kind == Kind::Image)
+        .cloned();
+    let Some(a) = found else {
+        // The message went (deleted, another conversation opened).
+        acts.later(|c| c.pop = None);
+        return;
+    };
+    let close = |acts: &mut Acts| acts.later(|c| c.pop = None);
+    if super::modals::menu_item(ui, t!("chat.copy_image"), false) {
+        let a = a.clone();
+        acts.later(move |c| c.copy_image(a));
+        close(acts);
+    }
+    if super::modals::menu_item(ui, t!("direct.download"), false) {
+        save_attachment(acts, &core.api, &a);
+        close(acts);
+    }
+    if super::modals::menu_item(ui, t!("chat.open"), false) {
+        open_attachment(acts, &core.api, &a);
+        close(acts);
+    }
+}
+
+/// Opens a web address or a file from the server in the browser, from a
+/// thread of its own (the window goes on meanwhile).
 pub fn open_external(url: String) {
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         std::thread::spawn(move || {
-            let _ = open::that(url);
+            if let Err(e) = crate::winsys::shell_open(&url) {
+                crate::logln!("link: o navegador não abriu: {e}");
+            }
         });
     }
 }
@@ -470,7 +518,7 @@ fn composer(
             .request_repaint_after(std::time::Duration::from_millis(200));
     }
     let mut send = false;
-    let mut paste = false;
+    let pasting = core.pasting;
     let id = composer_id(cid);
     // The "@" list, as it was on the last frame: while it shows, the
     // arrows, Enter, Tab and Esc are its own, taken before the box sees
@@ -543,6 +591,25 @@ fn composer(
             for up in &sends {
                 upload_row(ui, up, acts);
             }
+            if pasting > 0 {
+                Frame::new()
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 12,
+                        top: 8,
+                        bottom: 0,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(Icon::Clip.image(icons::SMALL, MUTED()));
+                            ui.label(
+                                egui::RichText::new(t!("chat.pasting"))
+                                    .size(12.0)
+                                    .color(MUTED()),
+                            );
+                        });
+                    });
+            }
             if !files.is_empty() {
                 Frame::new()
                     .inner_margin(Margin {
@@ -559,6 +626,12 @@ fn composer(
                         });
                     });
                 direct_toggle(ui, direct, acts);
+            }
+            // A voice message of this conversation takes the line's place
+            // (the text written stays for later).
+            if let Some(memo) = core.memo.as_ref().filter(|m| m.cid == cid) {
+                super::memo::bar(ui, core, memo, acts);
+                return;
             }
             let stickers = core.giphy.enabled();
             let draft = core.drafts.entry(cid).or_default();
@@ -598,21 +671,10 @@ fn composer(
             if resp.changed() {
                 acts.later(move |c| c.typed(cid));
             }
+            // Ctrl+V of a picture or of files is decided before the frame
+            // (`paste`): here only text arrives.
             if resp.has_focus() {
-                let (enter, ctrl_v) = ui.input(|i| {
-                    (
-                        i.key_pressed(Key::Enter) && !i.modifiers.shift,
-                        i.events.iter().any(|e| {
-                            matches!(
-                                e,
-                                egui::Event::Key { key: Key::V, pressed: true, modifiers, .. }
-                                    if modifiers.command
-                            ) || matches!(e, egui::Event::Paste(_))
-                        }),
-                    )
-                });
-                send = enter;
-                paste = ctrl_v && may_attach;
+                send = ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
             }
             if row.attach.as_ref().is_some_and(Response::clicked) {
                 acts.later(|c| c.pick_files(Pick::Attach));
@@ -624,6 +686,16 @@ fn composer(
             if row.emoji.clicked() {
                 let anchor = row.emoji.rect;
                 acts.later(move |c| c.open_emoji(PopKind::Emoji, anchor));
+            }
+            if let Some(mic) = &row.voice {
+                // The noise suppression's network gets ready while the
+                // pointer is on the button, so the message starts with it.
+                if mic.hovered() && core.voice.noise() == crate::voice::Noise::Ia {
+                    crate::voice::denoise::preload();
+                }
+                if mic.clicked() {
+                    acts.later(Core::start_memo);
+                }
             }
         });
     ui.ctx()
@@ -654,11 +726,71 @@ fn composer(
     if send {
         acts.later(Core::send_message);
     }
-    if paste {
-        acts.later(|c| {
-            c.paste_files();
-        });
+}
+
+/// The composer's id while one is on screen to take what is pasted: a
+/// conversation open (a text channel or a direct one) where I may write,
+/// with no dialog over it.
+fn composer_on_screen(core: &Core) -> Option<Id> {
+    if core.phase != crate::core::Phase::Ready || core.modal.is_some() {
+        return None;
     }
+    let cid = core.view.channel()?;
+    let may_send = match (core.current_dm(), core.current_channel()) {
+        (Some(d), _) => !core.blocks.contains(&d.user.id),
+        (None, Some((_, c))) => c.has_messages() && c.can(P_SEND),
+        _ => false,
+    };
+    may_send.then(|| composer_id(cid))
+}
+
+/// What a Ctrl+V brings, decided before the frame (main.rs
+/// `raw_input_hook`, clip.rs `Keys`): the event to put in its place.
+///
+/// In the composer, or with nothing focused while a conversation is open
+/// (the composer takes the focus then, as in Discord), files copied in
+/// Explorer attach to the next message; else a picture does, unless there
+/// is text too that is more than a link (Excel and OneNote put a picture
+/// beside the text they copy, Firefox the picture's address beside it).
+/// Text goes into the field that has the focus, as always. `plain`
+/// (Ctrl+Shift+V) takes the text alone; `again` (the keys held down)
+/// attaches nothing again.
+pub fn paste(
+    ctx: &egui::Context,
+    core: &mut Core,
+    plain: bool,
+    again: bool,
+) -> Option<egui::Event> {
+    let text = crate::clip::text();
+    let focused = ctx.memory(|m| m.focused());
+    let Some(id) = composer_on_screen(core).filter(|id| focused.is_none_or(|f| f == *id)) else {
+        return text.map(egui::Event::Paste);
+    };
+    if focused.is_none() {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+    if plain || again {
+        return text.map(egui::Event::Paste);
+    }
+    let files = crate::clip::files();
+    let image = files.is_empty()
+        && crate::clip::has_image()
+        && text.as_deref().is_none_or(crate::clip::just_a_link);
+    if files.is_empty() && !image {
+        return text.map(egui::Event::Paste);
+    }
+    if !core.may_attach_here() {
+        if text.is_none() {
+            core.toast(t!("chat.no_attach_here"));
+        }
+        return text.map(egui::Event::Paste);
+    }
+    if image {
+        core.paste_image();
+    } else {
+        core.add_files(files);
+    }
+    None
 }
 
 // ---------------------------------------------------------------- @mentions
@@ -888,7 +1020,14 @@ fn mention_list(
                             pos2(rect.left() + 8.0, rect.center().y - 13.0),
                             Vec2::splat(26.0),
                         );
-                        widgets::paint_avatar(ui, core, u, av, true, if lit { BG3() } else { BG1() });
+                        widgets::paint_avatar(
+                            ui,
+                            core,
+                            u,
+                            av,
+                            true,
+                            if lit { BG3() } else { BG1() },
+                        );
                         let name = ui.painter().layout_no_wrap(
                             u.name().to_owned(),
                             theme::bold(14.0),
@@ -923,16 +1062,18 @@ struct Line {
     text: Response,
     sticker: Option<Response>,
     emoji: Response,
+    voice: Option<Response>,
 }
 
 /// The attach button, the message being written, the sticker button (when
-/// GIPHY is on) and the emoji button, as the stylesheet had them
-/// (`align-items: flex-end`): the buttons at the bottom of the line, by
-/// the last line of text. The text goes first, at its place, so its height
-/// is known before the buttons go next to it; a plain row would put the
-/// buttons by the scroll area's own minimum height (64 px), not the text's.
-/// `picking`: the "@" list shows, and Tab and Esc are its own (the box
-/// keeps the focus).
+/// GIPHY is on), the emoji button and the microphone (a voice message,
+/// where files may go), as the stylesheet had them (`align-items:
+/// flex-end`): the buttons at the bottom of the line, by the last line of
+/// text. The text goes first, at its place, so its height is known before
+/// the buttons go next to it; a plain row would put the buttons by the
+/// scroll area's own minimum height (64 px), not the text's. `picking`:
+/// the "@" list shows, and Tab and Esc are its own (the box keeps the
+/// focus).
 #[allow(clippy::too_many_arguments)]
 fn input_line(
     ui: &mut Ui,
@@ -952,8 +1093,9 @@ fn input_line(
         .show(ui, |ui| {
             let full = ui.available_rect_before_wrap();
             let left = if may_attach { BUTTON + GAP } else { 0.0 };
-            // The sticker and emoji buttons sit side by side.
-            let right = if stickers { 2.0 * BUTTON } else { BUTTON };
+            // The sticker, emoji and microphone buttons sit side by side.
+            let beside = 1 + usize::from(stickers) + usize::from(may_attach);
+            let right = BUTTON * beside as f32;
             let width = (full.width() - left - GAP - right).max(40.0);
             let edit = TextEdit::multiline(draft)
                 .id(id)
@@ -1001,12 +1143,18 @@ fn input_line(
                 b
             });
             let emoji = button(ui, x, Icon::Smile, t!("chat.emoji"));
+            let voice = may_attach.then(|| {
+                let b = button(ui, x + BUTTON, Icon::Mic, t!("memo.record"));
+                crate::smoke::target(|| "gravar-voz".to_owned(), b.rect);
+                b
+            });
             ui.advance_cursor_after_rect(Rect::from_min_max(full.min, pos2(full.right(), bottom)));
             Line {
                 attach,
                 text,
                 sticker,
                 emoji,
+                voice,
             }
         })
         .inner
@@ -1208,11 +1356,7 @@ fn chip(ui: &mut Ui, name: &str, i: usize, acts: &mut Acts) {
                 });
                 let label = tf!("chat.remove_file", name = name);
                 if widgets::icon_button_sized(ui, Icon::X, 18.0, 12.0, Ib::Bare, &label).clicked() {
-                    acts.later(move |c| {
-                        if i < c.files.len() {
-                            c.files.remove(i);
-                        }
-                    });
+                    acts.later(move |c| c.remove_file(i));
                 }
             });
         });
@@ -1447,13 +1591,21 @@ fn message(
                     let who = r.author.as_ref().map_or(t!("chat.unknown"), |a| {
                         core.current_server().map_or(a.name(), |s| s.name_of(a))
                     });
-                    ui.label(egui::RichText::new(who).font(theme::bold(12.0)).color(TEXT()));
-                    let quote = match (r.content.is_empty(), &r.sticker) {
-                        (false, _) => r.content.as_str(),
-                        (true, Some(_)) => t!("chat.a_sticker"),
-                        (true, None) => t!("chat.an_attachment"),
+                    ui.label(
+                        egui::RichText::new(who)
+                            .font(theme::bold(12.0))
+                            .color(TEXT()),
+                    );
+                    let quote = match (r.content.is_empty(), &r.sticker, r.voice) {
+                        (false, ..) => r.content.clone(),
+                        (true, Some(_), _) => t!("chat.a_sticker").to_owned(),
+                        (true, None, Some(ms)) => tf!(
+                            "memo.quote",
+                            time = crate::media::clock(f64::from(ms) / 1000.0)
+                        ),
+                        (true, None, None) => t!("chat.an_attachment").to_owned(),
                     };
-                    widgets::ellipsis(ui, quote, theme::tiny(), MUTED());
+                    widgets::ellipsis(ui, &quote, theme::tiny(), MUTED());
                 });
             }
             if !grouped {
@@ -1463,10 +1615,11 @@ fn message(
                         .add(
                             egui::Label::new(
                                 egui::RichText::new(
-                                    core.current_server().map_or(author.name(), |s| s.name_of(&author)),
+                                    core.current_server()
+                                        .map_or(author.name(), |s| s.name_of(&author)),
                                 )
-                                    .font(theme::bold(14.0))
-                                    .color(color),
+                                .font(theme::bold(14.0))
+                                .color(color),
                             )
                             .sense(Sense::click())
                             .selectable(false),
@@ -1537,7 +1690,7 @@ fn message(
             if let Some(gid) = &m.sticker {
                 sticker(ui, core, m.id, gid, acts);
             }
-            for a in &m.attachments {
+            for (index, a) in m.attachments.iter().enumerate() {
                 if a.kind == Kind::Direct {
                     super::direct::card(ui, core, m, a, acts);
                 } else if super::player::playable(a) {
@@ -1545,11 +1698,13 @@ fn message(
                     if a.kind == Kind::Video {
                         let max = vec2(ui.available_width().min(super::player::INLINE_W), 320.0);
                         super::player::video(ui, core, a, acts, max, false);
+                    } else if let Some(v) = &a.voice {
+                        super::memo::bubble(ui, core, a, v, acts);
                     } else {
                         super::player::audio(ui, core, a, acts);
                     }
                 } else {
-                    attachment(ui, core, a, acts);
+                    attachment(ui, core, m.id, index, a, acts);
                 }
             }
             if !m.reactions.is_empty() {
@@ -1720,9 +1875,10 @@ fn tool_count(m: &Message, mine: bool, can_delete: bool, dm: bool) -> usize {
     2 + usize::from(editable(m, mine)) + usize::from(!mine && !dm) + usize::from(can_delete)
 }
 
-/// Mine, and not a sticker (the server does not edit those).
+/// Mine, and not a sticker (the server does not edit those) or a voice
+/// message (which has no text to edit, as in Discord).
 fn editable(m: &Message, mine: bool) -> bool {
-    mine && m.sticker.is_none()
+    mine && m.sticker.is_none() && m.voice().is_none()
 }
 
 /// How long a sticker in the conversation moves once it shows up; then it
@@ -1891,11 +2047,12 @@ fn reactions(ui: &mut Ui, core: &Core, m: &Message, acts: &mut Acts) {
     });
 }
 
-/// A picture inline (a click opens it to look at, "Baixar" over its corner
-/// saves it), anything else as a card that saves it where the person
-/// chooses. A message's file is encrypted on the server (e2e/file.rs): it
-/// comes down here, decrypted. Nothing a click brings down runs by itself.
-fn attachment(ui: &mut Ui, core: &Core, a: &Attachment, acts: &mut Acts) {
+/// A picture inline (a click opens it to look at, "Copiar imagem" and
+/// "Baixar" over its corner, and the same in its right-click menu),
+/// anything else as a card that saves it where the person chooses. A
+/// message's file is encrypted on the server (e2e/file.rs): it comes down
+/// here, decrypted. Nothing a click brings down runs by itself.
+fn attachment(ui: &mut Ui, core: &Core, mid: i64, index: usize, a: &Attachment, acts: &mut Acts) {
     ui.add_space(4.0);
     let sealed = crate::e2e::key_for(&a.url).is_some();
     if a.kind == Kind::Image {
@@ -1921,16 +2078,27 @@ fn attachment(ui: &mut Ui, core: &Core, a: &Attachment, acts: &mut Acts) {
             }
         };
         let picture = resp.rect;
-        if resp
+        crate::smoke::target(|| format!("imagem:{}", a.name), picture);
+        let resp = resp
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(&a.name)
-            .clicked()
-        {
+            .on_hover_text(&a.name);
+        if resp.clicked() {
             open_attachment(acts, &core.api, a);
         }
-        // Its button, at the top right while the pointer is on it (and
-        // while it comes down or once saved, to say so).
-        if ui.rect_contains_pointer(picture) || core.saves.contains_key(&a.url) {
+        if resp.secondary_clicked() {
+            let at = resp.interact_pointer_pos().unwrap_or(picture.center());
+            acts.later(move |c| {
+                c.pop = Some(Pop {
+                    kind: PopKind::Image { mid, index },
+                    anchor: Rect::from_min_size(at, Vec2::ZERO),
+                });
+            });
+        }
+        // Its buttons, at the top right while the pointer is on it: "Copiar
+        // imagem" and "Baixar" (that one also while it comes down or once
+        // saved, to say so).
+        let hovered = ui.rect_contains_pointer(picture);
+        if hovered || core.saves.contains_key(&a.url) {
             const SIDE: f32 = 30.0;
             let corner = Rect::from_min_size(
                 pos2(picture.right() - 6.0 - SIDE, picture.top() + 6.0),
@@ -1940,6 +2108,13 @@ fn attachment(ui: &mut Ui, core: &Core, a: &Attachment, acts: &mut Acts) {
                 .circle_filled(corner.center(), SIDE / 2.0, BG0().gamma_multiply(0.9));
             let mut over = ui.new_child(egui::UiBuilder::new().max_rect(corner));
             download_button(&mut over, core, a, SIDE, acts);
+            if hovered {
+                let left = corner.translate(vec2(-(SIDE + 6.0), 0.0));
+                ui.painter()
+                    .circle_filled(left.center(), SIDE / 2.0, BG0().gamma_multiply(0.9));
+                let mut over = ui.new_child(egui::UiBuilder::new().max_rect(left));
+                copy_button(&mut over, core, a, SIDE, acts);
+            }
         }
         return;
     }
@@ -2089,13 +2264,20 @@ mod tests {
         let (area, line) = laid_out("");
         let attach = line.attach.expect("attach").rect;
         let sticker = line.sticker.expect("figurinhas").rect;
+        let mic = line.voice.expect("microfone").rect;
         let (text, emoji) = (line.text.rect, line.emoji.rect);
         println!(
-            "área {area:?}\nanexo {attach:?}\ntexto {text:?}\nfigurinhas {sticker:?}\nemoji {emoji:?}"
+            "área {area:?}\nanexo {attach:?}\ntexto {text:?}\nfigurinhas {sticker:?}\nemoji {emoji:?}\nmicrofone {mic:?}"
         );
         assert!((text.height() - 36.0).abs() <= 1.0, "texto {text:?}");
         assert!(area.height() <= 36.0 + 12.0 + 1.0, "área {area:?}");
-        for (name, button) in [("anexo", attach), ("figurinhas", sticker), ("emoji", emoji)] {
+        let buttons = [
+            ("anexo", attach),
+            ("figurinhas", sticker),
+            ("emoji", emoji),
+            ("microfone", mic),
+        ];
+        for (name, button) in buttons {
             assert!(
                 (button.center().y - text.center().y).abs() <= 1.0,
                 "{name} {button:?} fora da linha do texto {text:?}"
@@ -2104,15 +2286,23 @@ mod tests {
         // In order, none over another, all inside the line.
         assert!(attach.right() <= text.left() && text.right() <= sticker.left());
         assert!(sticker.right() <= emoji.left(), "{sticker:?} {emoji:?}");
-        assert!(emoji.right() <= area.right() + 0.5, "{emoji:?} {area:?}");
+        assert!(emoji.right() <= mic.left(), "{emoji:?} {mic:?}");
+        assert!(mic.right() <= area.right() + 0.5, "{mic:?} {area:?}");
         // Several lines: the box grows, and the buttons stay by the last
         // one (the stylesheet's `align-items: flex-end`).
         let (_, line) = laid_out("um\ndois\ntrês\nquatro");
         let attach = line.attach.expect("attach").rect;
         let sticker = line.sticker.expect("figurinhas").rect;
+        let mic = line.voice.expect("microfone").rect;
         let (text, emoji) = (line.text.rect, line.emoji.rect);
         assert!(text.height() > 70.0, "texto {text:?}");
-        for (name, button) in [("anexo", attach), ("figurinhas", sticker), ("emoji", emoji)] {
+        let buttons = [
+            ("anexo", attach),
+            ("figurinhas", sticker),
+            ("emoji", emoji),
+            ("microfone", mic),
+        ];
+        for (name, button) in buttons {
             assert!(
                 (button.bottom() - text.bottom()).abs() <= 2.0,
                 "{name} {button:?} longe da última linha {text:?}"

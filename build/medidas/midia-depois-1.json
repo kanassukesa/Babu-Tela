@@ -1,0 +1,16 @@
+{
+  "midia.fim.ana.fora_dos_heaps": 267.3,
+  "midia.fim.ana.heaps": 46.6,
+  "midia.ini.ana.cpu": 11.220331134745122,
+  "midia.ini.ana.ram": 316.89603365384613,
+  "midia.ini.ana.ram_max": 208.24609375,
+  "midia.ini.ana.ram_propria": 138.62890625,
+  "midia.intervalo.p50": 33.71,
+  "midia.intervalo.p95": 34.21,
+  "midia.passadas": 262.0,
+  "midia.quadro.p50": 0.6,
+  "midia.quadro.p95": 0.85,
+  "midia.quadros": 259.0,
+  "midia.textura.p50": 0.0,
+  "midia.textura.p95": 0.01
+}

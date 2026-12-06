@@ -17,7 +17,7 @@ use crate::core::{Core, Pop, PopKind};
 use crate::icons::Icon;
 use crate::ink::{self, COLORS, Ink, Page, Pen, SIZES, Surface, Tool};
 use crate::t;
-use crate::theme::{self, ACCENT, MUTED};
+use crate::theme::{self, ACCENT, MUTED, TEXT};
 
 /// The tools, in the toolbar's order.
 const TOOLS: [(Tool, Icon); 8] = [
@@ -78,6 +78,8 @@ pub fn over(
             toolbar(ui, ink, page.surface, clip, acts);
         }
         keys(ui, ink);
+    } else if !hidden && ui.rect_contains_pointer(clip) {
+        start(ui, ink, page.surface, clip);
     }
 }
 
@@ -314,6 +316,39 @@ fn keys(ui: &Ui, ink: &Ink) {
         ink.redo();
     } else if undo {
         ink.undo();
+    }
+}
+
+/// "Anotar", at the top right of the picture while the pointer is on it.
+fn start(ui: &mut Ui, ink: &Ink, surface: Surface, clip: Rect) {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(t!("ink.annotate").to_owned(), theme::bold(13.0), TEXT());
+    let size = vec2(galley.size().x + 44.0, 30.0);
+    let rect = Rect::from_min_size(pos2(clip.right() - size.x - 10.0, clip.top() + 10.0), size);
+    let resp = ui.interact(
+        rect,
+        Id::unique(("ink-start", surface.owner, surface.id)),
+        Sense::click(),
+    );
+    crate::smoke::target(|| "anotar".into(), rect);
+    let bg = Color32::from_black_alpha(if resp.hovered() { 0xf0 } else { 0xc0 });
+    ui.painter().rect_filled(rect, CornerRadius::same(15), bg);
+    Icon::Edit.image(16.0, TEXT()).paint_at(
+        ui,
+        Rect::from_center_size(pos2(rect.left() + 19.0, rect.center().y), Vec2::splat(16.0)),
+    );
+    ui.painter().galley(
+        pos2(rect.left() + 33.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        TEXT(),
+    );
+    if resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(t!("ink.annotate_tip"))
+        .clicked()
+    {
+        ink.open(surface);
     }
 }
 

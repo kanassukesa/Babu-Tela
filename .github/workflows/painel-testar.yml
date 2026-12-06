@@ -1,0 +1,115 @@
+# Vai em kanassukesa/Babu-Tela, no caminho .github/workflows/painel-testar.yml
+#
+# O Painel do Trio chama este workflow pelo botão "Compilar para testar".
+# Ele compila o Babu Tela de um commit de qualquer um dos 3 repositórios e
+# deixa um .zip para baixar, com uma cópia de TESTE:
+#   - compilada sem as chaves de atualização: nunca se atualiza sozinha;
+#   - aberta pelo "Abrir versão de teste.cmd", com um perfil próprio
+#     (PROSA_USERDATA) na pasta do zip: não mexe no Babu Tela instalado,
+#     nem nas contas e configurações dele, e pode ficar aberta junto.
+
+name: Painel do Trio - compilar para testar
+run-name: Teste ${{ inputs.sha }} de ${{ inputs.repo }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Repositório (dono/nome)
+        required: true
+      sha:
+        description: Commit (40 caracteres)
+        required: true
+      por:
+        description: Quem pediu (usuário do GitHub)
+        required: true
+
+# O código compilado vem do repositório de um dos 3: o token daqui só lê.
+permissions:
+  contents: read
+
+concurrency:
+  group: painel-testar-${{ inputs.sha }}
+  cancel-in-progress: false
+
+env:
+  # O servidor de sempre; a cópia de teste conversa com as mesmas contas.
+  BABUTELA_SERVER_URL: https://babutela.babutela.workers.dev
+  CARGO_TERM_COLOR: never
+
+jobs:
+  compilar:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Conferir o pedido
+        shell: bash
+        env:
+          REPO: ${{ inputs.repo }}
+          SHA: ${{ inputs.sha }}
+          POR: ${{ inputs.por }}
+        run: |
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::repositório inválido"; exit 1; }
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]                   || { echo "::error::commit inválido"; exit 1; }
+          [[ "$POR" =~ ^[A-Za-z0-9-]+$ ]]                  || { echo "::error::usuário inválido"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo }}
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: NASM (codecs H.264 e AV1)
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Rust estável
+        shell: pwsh
+        run: rustup update stable --no-self-update; rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Um cache só para as versões dos 3: as dependências quase não mudam.
+          shared-key: painel-testar
+
+      - name: Compilar o app
+        shell: pwsh
+        run: cargo build --release --locked -p babutela
+
+      - name: Montar o zip
+        shell: pwsh
+        env:
+          REPO: ${{ inputs.repo }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          $pasta = "teste"
+          New-Item -ItemType Directory -Force $pasta | Out-Null
+          Copy-Item target\release\babutela.exe "$pasta\Babu Tela (teste).exe"
+          @"
+          @echo off
+          rem Abre esta versao de teste com um perfil so dela, nesta pasta.
+          set "PROSA_USERDATA=%~dp0perfil-de-teste"
+          start "" "%~dp0Babu Tela (teste).exe"
+          "@ -replace "(?m)^          ", "" | Out-File -Encoding ascii "$pasta\Abrir versão de teste.cmd"
+          $curto = $env:SHA.Substring(0, 7)
+          @"
+          Babu Tela - versão de TESTE
+          Código: $env:REPO, commit $curto
+          https://github.com/$env:REPO/commit/$env:SHA
+
+          Para abrir: dois cliques em "Abrir versão de teste.cmd".
+
+          - Não instala nada e não mexe no Babu Tela instalado.
+          - Usa um perfil separado (a pasta perfil-de-teste, criada aqui):
+            é preciso entrar na conta de novo.
+          - Nunca se atualiza sozinha.
+          - Para apagar, é só apagar esta pasta.
+          "@ -replace "(?m)^          ", "" | Out-File -Encoding utf8 "$pasta\LEIA-ME.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: babu-tela-teste-${{ inputs.sha }}
+          path: teste
+          retention-days: 14

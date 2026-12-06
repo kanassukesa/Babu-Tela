@@ -18,10 +18,5 @@
     }
   ],
   "notas": [],
-  "focos": {
-    "kanassukesa": {
-      "texto": "teste do Claude",
-      "quando": "2026-12-06T01:28:11.173Z"
-    }
-  }
+  "focos": {}
 }

@@ -16,5 +16,16 @@
         "kanassukesa"
       ]
     }
-  ]
+  ],
+  "notas": [
+    {
+      "id": "cc590589-8dfe-46bb-9ca9-43dfcb8396c7",
+      "autor": "kanassukesa",
+      "texto": "Teste do Claude (vou apagar): **negrito** e link https://github.com/kanassukesa/Babu-Tela\n- item um\n- item dois",
+      "quando": "2026-12-06T01:27:54.800Z",
+      "fixada": false,
+      "resolvida": null
+    }
+  ],
+  "focos": {}
 }
